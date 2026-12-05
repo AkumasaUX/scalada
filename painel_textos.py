@@ -1119,14 +1119,38 @@ def ip_pelo_proxy(proxy, timeout=6):
     import urllib.request
     abridor = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
-    try:
-        with abridor.open("http://api.ipify.org", timeout=timeout) as r:
+    try:  # HTTPS: os apps (TikTok) usam HTTPS, e muito proxy grátis só passa HTTP
+        with abridor.open("https://api.ipify.org", timeout=timeout) as r:
             ip = r.read(64).decode(errors="ignore").strip()
         if not ipaddress.ip_address(ip).is_global:
             return None
     except Exception:
         return None
     return ip if ip != meu_ip_real() else None
+
+
+def proxy_responde(proxy, timeout=8):
+    """O proxy ainda deixa navegar? (diferente do ip_pelo_proxy, aceita proxy que não troca o IP)."""
+    import urllib.request
+    abridor = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+    for _ in range(2):  # duas chances: proxy grátis às vezes só demora
+        try:
+            with abridor.open("https://api.ipify.org", timeout=timeout) as r:  # HTTPS, como os apps
+                if r.read(64):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def internet_no_pc(timeout=6):
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://api.ipify.org", timeout=timeout) as r:
+            return bool(r.read(64))
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- emulador leve
@@ -1817,6 +1841,91 @@ class Adb:
             time.sleep(0.6)
         return False
 
+    # Roleta desenhada, sem texto na tela (TikTok): só aparecem "Month picker", "Day picker", "Year picker"
+    # e o campo de cima com a data escolhida ("November 30, 2006"). Gira pelo tamanho da roleta e confere
+    # o valor no campo.
+    SELETORES_DATA = (("mes", r"month|m[eê]s"), ("dia", r"\bday|\bdia"), ("ano", r"year|\bano"))
+
+    @classmethod
+    def _seletores_data(cls, nos, mes_primeiro=False):
+        """{"dia"|"mes"|"ano": nó} das roletas sem texto, pelo nome (ou pela ordem do idioma)."""
+        rolos = [n for n in nos if re.search(r"SeekBar|NumberPicker|Picker", n.get("class", ""))
+                 and n.get("scrollable") == "true" and not n.get("text")]
+        out = {}
+        for n in rolos:
+            desc = " ".join(n.get(k, "") for k in ("content-desc", "resource-id")).lower()
+            for chave, padrao in cls.SELETORES_DATA:
+                if chave not in out and re.search(padrao, desc):
+                    out[chave] = n
+                    break
+        if not out and len(rolos) == 3:  # sem nome: vale a ordem da esquerda para a direita
+            ordem = ("mes", "dia", "ano") if mes_primeiro else ("dia", "mes", "ano")
+            out = dict(zip(ordem, sorted(rolos, key=lambda n: n["x"])))
+        return out
+
+    @staticmethod
+    def _campo_data(nos):
+        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+        return next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
+                     " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
+                    campos[0] if len(campos) == 1 else None)
+
+    @classmethod
+    def _data_do_texto(cls, texto, mes_primeiro=False):
+        """(dia, mês, ano) de "November 30, 2006", "30 de novembro de 2006" ou "30/11/2006", ou None."""
+        s = (texto or "").lower()
+        achou = re.search(r"\b(?:19|20)\d\d\b", s)
+        if not achou:
+            return None
+        resto = s[:achou.start()] + " " + s[achou.end():]
+        mes = next((v[1] for p in re.findall(r"[^\W\d_]+", resto)
+                    for v in [cls._valor_roleta(p)] if v and v[0] == "mes"), None)
+        nums = [int(x) for x in re.findall(r"\b\d{1,2}\b", resto)]
+        if mes:
+            dia = nums[0] if nums else 0
+        elif len(nums) >= 2:
+            mes, dia = (nums[0], nums[1]) if mes_primeiro else (nums[1], nums[0])
+        else:
+            return None
+        return (dia, mes, int(achou.group())) if 1 <= dia <= 31 and 1 <= mes <= 12 else None
+
+    def _girar_seletor(self, chave, alvo, mes_primeiro, tentativas=15):
+        """Gira a roleta sem texto até o campo da data mostrar `alvo` em `chave`."""
+        indice = {"dia": 0, "mes": 1, "ano": 2}[chave]
+        passo = antes = None
+        for _ in range(tentativas):
+            nos = self.ler_tela()
+            rolo = self._seletores_data(nos, mes_primeiro).get(chave)
+            campo = self._campo_data(nos)
+            data = self._data_do_texto(campo.get("text", ""), mes_primeiro) if campo else None
+            if not rolo or not data:
+                return False
+            valor = data[indice]
+            if valor == alvo:
+                return True
+            if antes:  # acerta o tamanho da linha pelo que o último arrasto andou
+                de, k, linhas = antes
+                andou = valor - de
+                if andou and (andou > 0) == (linhas > 0) and abs(andou) != k:
+                    passo = max(10, passo * k / abs(andou))
+            if passo is None:
+                passo = rolo["h"] / 3  # mostra 3 linhas: a de cima, a escolhida e a de baixo
+            alt = max((n["y1"] + n["h"] for n in nos), default=2000)
+            linhas = alvo - valor  # os valores crescem para baixo: arrastar para cima aumenta
+            if linhas > 0:
+                y0 = rolo["y1"] + rolo["h"] - passo / 2
+                k = min(linhas, max(1, int((y0 - 60) // passo)), 10)
+                y1 = y0 - k * passo
+            else:
+                y0 = rolo["y1"] + passo / 2
+                k = min(-linhas, max(1, int((alt - 60 - y0) // passo)), 10)
+                y1 = y0 + k * passo
+            self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]), str(int(y1)),
+                       str(300 + 150 * k))  # devagar: sem embalo, para parar no lugar certo
+            time.sleep(0.6)
+            antes = (valor, k, linhas)
+        return False
+
     def por_data(self, dia, mes, ano, avancar):
         """Põe a data de nascimento: gira a roleta (dia/mês/ano) ou digita num campo de data.
         Manda ("data", ok, detalhe)."""
@@ -1827,8 +1936,17 @@ class Adb:
                     self.shell("getprop", "ro.product.locale").strip()
             except AdbErro:
                 local = ""
-            cols = self._colunas_roleta(nos, mes_primeiro=local.replace("_", "-").lower() == "en-us")
-            if cols:
+            mes_primeiro = local.replace("_", "-").lower() == "en-us"
+            cols = self._colunas_roleta(nos, mes_primeiro=mes_primeiro)
+            rolos = {} if cols else self._seletores_data(nos, mes_primeiro)
+            campo_data = self._campo_data(nos)
+            if rolos and campo_data and self._data_do_texto(campo_data.get("text", ""), mes_primeiro):
+                faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
+                          if chave in rolos and not self._girar_seletor(chave, alvo, mes_primeiro)]
+                faltou += [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia")) if chave not in rolos]
+                if faltou:
+                    return self.ui.put(("data", False, "não consegui acertar " + ", ".join(faltou)))
+            elif cols:
                 xs = {k: g["x"] for k, g in cols.items()}
                 faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
                           if chave in cols and not self._girar_coluna(chave, alvo, xs[chave])]
@@ -1845,6 +1963,10 @@ class Adb:
                 self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
                 time.sleep(0.4)
                 self.shell("input", "text", f"{dia:02d}{mes:02d}{ano}")
+                time.sleep(0.5)
+                depois = self._data_do_texto((self._campo_data(self.ler_tela()) or {}).get("text", ""), mes_primeiro)
+                if depois and depois != (dia, mes, ano):  # o campo não aceitou o que foi digitado
+                    return self.ui.put(("data", False, "o campo de data não aceitou a data digitada"))
             botao = ""
             if avancar:
                 time.sleep(0.8)
@@ -2363,6 +2485,24 @@ class Adb:
         self.shell("settings", "put", "global", "http_proxy", ":0")
         self.ui.put(("proxy", "removido"))
 
+    def vigiar_proxy(self):
+        """Se o emulador está com um proxy que morreu, ele fica sem internet (o Android não avisa).
+        Tira o proxy para voltar à internet do PC. Manda ("proxy", "caiu", proxy)."""
+        try:
+            atual = self.proxy_no_emulador()
+        except AdbErro:
+            return  # emulador desligado
+        if not atual or proxy_responde(atual) or not internet_no_pc():
+            return  # sem proxy, proxy vivo, ou o problema é a internet do PC
+        try:
+            if self.proxy_no_emulador() != atual:
+                return  # trocaram o proxy enquanto testava
+            self.shell("settings", "put", "global", "http_proxy", ":0")
+        except AdbErro:
+            return
+        registrar(f"proxy {atual} parou de funcionar: tirado do emulador (voltou à internet do PC)")
+        self.ui.put(("proxy", "caiu", atual))
+
     def ver_proxy(self):
         atual = self.proxy_no_emulador()
         self.ui.put(("proxy", "info", atual))
@@ -2623,6 +2763,7 @@ class Painel:
         self.textos = self.dados["textos"]
         self.ui = queue.Queue()
         self.adb = Adb(self.cfg, self.ui)
+        threading.Thread(target=self._vigiar_proxy, daemon=True).start()
         self.atalhos = None
         self.acoplador = None
         self.cartoes = []
@@ -3211,6 +3352,17 @@ class Painel:
                          args=(list(self.cfg["proxies"]), self.cfg["proxy_atual"], aleatorio, renovar,
                                baixar)).start()
 
+    def _vigiar_proxy(self):
+        """Thread: a cada minuto confere se o proxy do emulador ainda funciona (tira se morreu)."""
+        time.sleep(15)
+        while True:
+            if not self.trocando_proxy:
+                try:
+                    self.adb.vigiar_proxy()
+                except Exception:
+                    registrar("ERRO ao conferir o proxy", sys.exc_info())
+            time.sleep(60)
+
     def menu_proxy(self, widget):
         m = self.novo_menu()
         m.add_command(label="Próximo proxy", command=self.trocar_proxy)
@@ -3251,6 +3403,11 @@ class Painel:
             self.cfg["proxy_atual"] = ""
             self.salvar()
             self.status("Proxy removido: o emulador voltou ao IP normal.", "ok")
+        elif msg[1] == "caiu":
+            self.cfg["proxy_atual"] = ""
+            self.salvar()
+            self.status(f"O proxy {msg[2]} parou e o emulador ficou sem internet. Tirei o proxy: "
+                        "agora ele usa a internet do PC.", "ok")
         elif msg[1] == "info":
             self.status(f"Proxy no emulador: {msg[2] or 'nenhum (IP normal)'}.", "ok")
             if msg[2] != self.cfg["proxy_atual"]:
