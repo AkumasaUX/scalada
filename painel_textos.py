@@ -1119,14 +1119,149 @@ def ip_pelo_proxy(proxy, timeout=6):
     import urllib.request
     abridor = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
-    try:
-        with abridor.open("http://api.ipify.org", timeout=timeout) as r:
+    try:  # HTTPS: os apps (TikTok) usam HTTPS, e muito proxy grátis só passa HTTP
+        with abridor.open("https://api.ipify.org", timeout=timeout) as r:
             ip = r.read(64).decode(errors="ignore").strip()
         if not ipaddress.ip_address(ip).is_global:
             return None
     except Exception:
         return None
     return ip if ip != meu_ip_real() else None
+
+
+MESES_INGLES = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                "October", "November", "December")
+
+
+def data_ingles(dia, mes, ano):
+    """Data como o TikTok mostra: "June 14, 1997" (mês pelo nome, em inglês)."""
+    return f"{MESES_INGLES[mes - 1]} {dia}, {ano}"
+
+
+def proxy_responde(proxy, timeout=8):
+    """O proxy ainda deixa navegar? (diferente do ip_pelo_proxy, aceita proxy que não troca o IP)."""
+    import urllib.request
+    abridor = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+    for _ in range(2):  # duas chances: proxy grátis às vezes só demora
+        try:
+            with abridor.open("https://api.ipify.org", timeout=timeout) as r:  # HTTPS, como os apps
+                if r.read(64):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+# ---------------------------------------------------------------- empresa (CNPJ)
+
+DIR_EMPRESA = os.path.join(PASTA, "empresa")  # imagens do comprovante de CNPJ
+
+# Leitor de texto que já vem no Windows 10/11 (Windows.Media.Ocr): lê o texto da imagem, sem internet.
+OCR_PS = r'''param([string]$Caminho)
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and
+  $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Esperar($op, $tipo) { $t = $asTask.MakeGenericMethod($tipo).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; $t.Result }
+$arq = Esperar ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Caminho)) ([Windows.Storage.StorageFile])
+$fluxo = Esperar ($arq.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$dec = Esperar ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($fluxo)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp = Esperar ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$motor = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$res = Esperar ($motor.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+$res.Lines | % { $_.Text }
+'''
+
+
+def ler_texto_imagem(caminho):
+    """Texto da imagem pelo leitor do Windows. Levanta OSError se não der."""
+    if not WINDOWS:
+        raise OSError("o leitor de imagem só funciona no Windows")
+    script = os.path.join(tempfile.gettempdir(), "painel_ocr.ps1")
+    with open(script, "w", encoding="utf-8-sig") as f:
+        f.write(OCR_PS)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                            os.path.abspath(caminho)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise OSError("o leitor de imagem demorou demais")
+    if r.returncode != 0 and not r.stdout.strip():
+        raise OSError("o leitor de imagem do Windows falhou: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    return r.stdout
+
+
+def cnpj_valido(d):
+    """14 dígitos com os dois dígitos verificadores certos."""
+    if not re.fullmatch(r"\d{14}", d) or len(set(d)) == 1:
+        return False
+    for n in (12, 13):
+        pesos = list(range(n - 7, 1, -1)) + list(range(9, 1, -1))
+        soma = sum(int(x) * w for x, w in zip(d[:n], pesos))
+        if int(d[n]) != (0 if soma % 11 < 2 else 11 - soma % 11):
+            return False
+    return True
+
+
+def achar_cnpjs(texto):
+    """CNPJs válidos no texto lido da imagem (o leitor às vezes põe espaço no meio do número)."""
+    achados = []
+    for m in re.finditer(r"\d{2}\s?\.?\s?\d{3}\s?\.?\s?\d{3}\s?/?\s?\d{4}\s?-?\s?\d{2}", texto):
+        d = re.sub(r"\D", "", m.group())
+        if cnpj_valido(d) and d not in achados:
+            achados.append(d)
+    return achados
+
+
+def formatar_cnpj(d):
+    return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+
+
+def dados_do_cnpj(d, timeout=15):
+    """Dados públicos do CNPJ (cadastro da Receita, pela BrasilAPI): [(rótulo, valor)].
+    Levanta OSError sem internet ou se o CNPJ não existir."""
+    import urllib.request
+    import urllib.error
+    try:
+        pedido = urllib.request.Request(f"https://brasilapi.com.br/api/cnpj/v1/{d}",
+                                        headers={"User-Agent": "PainelAcessivel/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(pedido, timeout=timeout) as r:
+            x = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise OSError("CNPJ não encontrado na Receita" if e.code == 404 else f"a consulta respondeu {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"sem internet para consultar o CNPJ ({getattr(e, 'reason', e)})")
+
+    def junta(*partes, sep=", "):
+        return sep.join(str(p).strip() for p in partes if p and str(p).strip())
+    cep = re.sub(r"\D", "", str(x.get("cep") or ""))
+    tel = re.sub(r"\D", "", str(x.get("ddd_telefone_1") or ""))
+    abertura = str(x.get("data_inicio_atividade") or "")
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", abertura):
+        abertura = "/".join(reversed(abertura.split("-")))
+    campos = [("CNPJ", formatar_cnpj(d)), ("Razão social", x.get("razao_social")),
+              ("Nome fantasia", x.get("nome_fantasia")),
+              ("Endereço", junta(junta(x.get("descricao_tipo_de_logradouro"), x.get("logradouro"), sep=" "),
+                                 x.get("numero"), x.get("complemento"))),
+              ("Bairro", x.get("bairro")), ("Cidade", junta(x.get("municipio"), x.get("uf"), sep=" - ")),
+              ("CEP", f"{cep[:5]}-{cep[5:]}" if len(cep) == 8 else cep),
+              ("Telefone", f"({tel[:2]}) {tel[2:]}" if len(tel) >= 10 else tel), ("E-mail", x.get("email")),
+              ("Abertura", abertura), ("Situação", x.get("descricao_situacao_cadastral")),
+              ("Atividade", x.get("cnae_fiscal_descricao"))]
+    return [(k, str(v).strip()) for k, v in campos if v and str(v).strip()]
+
+
+def internet_no_pc(timeout=6):
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://api.ipify.org", timeout=timeout) as r:
+            return bool(r.read(64))
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- emulador leve
@@ -1677,11 +1812,219 @@ class Adb:
                 return texto
         return ""
 
+    # Cadastro sem número de celular: sai da tela de telefone e vai para a de e-mail.
+    ROTULOS_EMAIL = {"usar": ("use phone or email", "usar telefone ou e-mail", "usar telefone ou email"),
+                     "aba": ("email", "e-mail")}
+
+    def ir_para_email(self, nos):
+        """Na 1ª tela do cadastro toca em "Use phone or email"; na tela de telefone toca na aba Email.
+        Devolve a tela nova (ou a mesma, se não havia nada a tocar)."""
+        for etapa in ("usar", "aba"):
+            alvo = next((n for n in nos if (n.get("text") or n.get("content-desc") or "").strip().lower()
+                         in self.ROTULOS_EMAIL[etapa] and n.get("selected") != "true"
+                         and n.get("package") in (self.TIKTOK, TIKTOK_STUDIO)), None)  # só no TikTok
+            if alvo:
+                self.shell("input", "touchscreen", "tap", str(alvo["x"]), str(alvo["y"]))
+                time.sleep(2.0 if etapa == "usar" else 1.2)
+                nos = self.ler_tela()
+        return nos
+
+    # --- entrar numa conta guardada (aba Contas → Entrar no TikTok)
+
+    ROTULOS_LOGIN = (  # na ordem de prioridade: o primeiro que aparecer na tela é tocado
+        ("ok", ("ok",)),  # aviso "Your account was logged out"
+        ("aba", ("email / username", "email/username", "e-mail / nome de usuário", "e-mail/nome de usuário")),
+        ("usar", ("use phone / email / username", "usar telefone / e-mail / nome de usuário")),
+        ("outra", ("add another account", "adicionar outra conta")),
+        ("entrar", ("already have an account? log in", "já tem uma conta? entrar", "log in", "entrar")),
+        ("perfil", ("profile", "perfil")),
+    )
+    BOTOES_LOGIN = ("log in", "continue", "next", "entrar", "continuar", "avançar")
+
+    @staticmethod
+    def _texto_shell(texto):
+        """Texto para `input text`, protegido do shell do Android (senhas com símbolos)."""
+        return "'" + texto.replace(" ", "%s").replace("'", "'\\''") + "'"
+
+    def _digitar_no_campo(self, campo, texto):
+        self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+        time.sleep(0.5)
+        if campo.get("text") and campo.get("text") != campo.get("hint"):  # já tinha algo: apaga
+            self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+            self.tecla(67)
+        self.shell("input", "text", self._texto_shell(texto))
+        time.sleep(0.6)
+
+    def _tocar_botao_login(self):
+        for n in self.ler_tela():
+            texto = (n.get("text") or n.get("content-desc") or "").strip().lower()
+            if texto in self.BOTOES_LOGIN and n.get("enabled") != "false" and "Button" in n.get("class", ""):
+                self.shell("input", "touchscreen", "tap", str(n["x"]), str(n["y"]))
+                return texto
+        return ""
+
+    def entrar_conta(self, email, senha):
+        """Abre o TikTok e entra na conta: Add another account → Use phone / email / username →
+        Email / Username → e-mail → Continue → senha → Log in. Manda ("login", ok, detalhe)."""
+        try:
+            foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
+            if self.TIKTOK not in foco:
+                self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
+                time.sleep(6)
+            email_feito = False
+            tocados = []
+            for _ in range(14):
+                nos = self.ler_tela()
+                if not any(n.get("package") == self.TIKTOK for n in nos):
+                    time.sleep(1.5)
+                    continue
+                senha_campo = next((n for n in nos if "EditText" in n.get("class", "")
+                                    and (n.get("password") == "true"
+                                         or re.search(r"password|senha", (n.get("hint") or "").lower()))), None)
+                if senha_campo:
+                    self._digitar_no_campo(senha_campo, senha)
+                    botao = self._tocar_botao_login()
+                    return self.ui.put(("login", True, botao))
+                email_campo = next((n for n in nos if "EditText" in n.get("class", "")
+                                    and re.search(r"email|username|e-mail|usuário",
+                                                  (n.get("hint") or "").lower())), None)
+                if email_campo and not email_feito:
+                    self._digitar_no_campo(email_campo, email)
+                    email_feito = True
+                    self._tocar_botao_login()
+                    time.sleep(3)
+                    continue
+                if email_feito:  # esperando a tela da senha
+                    time.sleep(1.5)
+                    continue
+                alvo = None
+                for nome, rotulos in self.ROTULOS_LOGIN:
+                    alvo = next((n for n in nos if (n.get("text") or n.get("content-desc") or "").strip().lower()
+                                 in rotulos and n.get("selected") != "true" and n.get("enabled") != "false"), None)
+                    if alvo:
+                        break
+                if not alvo:
+                    if any((n.get("text") or "").strip().lower() in ("edit profile", "editar perfil") for n in nos):
+                        return self.ui.put(("login", False, "o TikTok já está com uma conta entrada. "
+                                                            "Saia dela antes (Perfil → ☰ → Sair)"))
+                    time.sleep(1.5)
+                    continue
+                if tocados[-3:].count(nome) == 3:  # tocou 3 vezes no mesmo e não saiu do lugar
+                    break
+                tocados.append(nome)
+                self.shell("input", "touchscreen", "tap", str(alvo["x"]), str(alvo["y"]))
+                time.sleep(2.5)
+            self.ui.put(("login", False, "pus o e-mail, mas o TikTok não pediu a senha. Veja o aviso na tela "
+                                         "do emulador" if email_feito else "não achei a tela de login do TikTok"))
+        except AdbErro as e:
+            self.ui.put(("login", False, str(e)))
+
+    # --- formulário de verificação da empresa (aba Empresa → Preencher sozinho)
+
+    # Campo da tela → dado do CNPJ. Vale o primeiro padrão que bater no nome do campo
+    # (dica, rótulo em cima dele, id). A ordem importa: "business name" antes de "name".
+    CAMPOS_EMPRESA = (
+        ("CNPJ", r"cnpj|registration|registro|inscri[çc][ãa]o|tax ?id|business (id|number)|company (number|id)"
+                 r"|license number|n[úu]mero da empresa"),
+        ("E-mail", r"e-?mail"),
+        ("Telefone", r"phone|telefone|celular|contact number|n[úu]mero de contato"),
+        ("CEP", r"\bcep\b|postal|zip"),
+        ("Nome fantasia", r"fantasia|trade ?name|brand name|nome comercial|\bdba\b"),
+        ("Razão social", r"raz[ãa]o social|legal (business |entity |company )?name|business name|company name"
+                         r"|nome (da |de )?empresa|nome empresarial|entity name|registered name"),
+        ("Bairro", r"bairro|district|neighbo"),
+        ("Cidade", r"\bcity\b|cidade|munic[íi]pio"),
+        ("UF", r"\bstate\b|estado|\buf\b|province|prov[íi]ncia"),
+        ("Endereço", r"address|endere[çc]o|street|logradouro|\brua\b"),
+    )
+
+    @staticmethod
+    def _sem_acento(texto):
+        """O `input text` do Android não digita acento: "São Paulo" vira "Sao Paulo"."""
+        import unicodedata
+        return "".join(c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c))
+
+    def _nome_do_campo(self, campo, nos):
+        """Dica, id e o rótulo escrito logo acima (ou à esquerda) do campo."""
+        partes = [campo.get(k, "") for k in ("hint", "resource-id", "content-desc")]
+        if campo.get("text") and campo.get("text") == campo.get("hint"):
+            partes.append(campo["text"])
+        rotulos = [n for n in nos if "TextView" in n.get("class", "") and n.get("text")
+                   and 0 <= campo["y1"] - (n["y1"] + n["h"]) <= 120
+                   and n["x1"] < campo["x1"] + campo["w"] and n["x1"] + n["w"] > campo["x1"]]
+        if rotulos:
+            partes.append(max(rotulos, key=lambda n: n["y1"])["text"])  # o mais perto, logo acima
+        return " ".join(partes).lower()
+
+    def _dado_do_campo(self, nome, dados):
+        for chave, padrao in self.CAMPOS_EMPRESA:
+            if re.search(padrao, nome):
+                return chave, dados.get(chave, "")
+        return None, ""
+
+    def preencher_empresa(self, lista_dados):
+        """Preenche os campos do formulário que está na tela com os dados do CNPJ (só os vazios e só os
+        que ele reconhece). Desce a tela para achar os de baixo. Não toca em Enviar.
+        Manda ("empresa_form", preenchidos, nao_reconhecidos)."""
+        dados = {k: v for k, v in lista_dados}
+        if "Cidade" in dados and " - " in dados["Cidade"]:  # "SAO PAULO - SP": cidade e UF separadas
+            dados["Cidade"], dados["UF"] = dados["Cidade"].rsplit(" - ", 1)
+        if "CNPJ" in dados:
+            dados["CNPJ"] = re.sub(r"\D", "", dados["CNPJ"])  # formulário costuma querer só os números
+        if "Telefone" in dados:
+            dados["Telefone"] = re.sub(r"\D", "", dados["Telefone"])
+        if "CEP" in dados:
+            dados["CEP"] = re.sub(r"\D", "", dados["CEP"])
+        try:
+            feitos, nao_sei, vistos = [], [], set()
+            for volta in range(4):  # a tela e até 3 roladas para baixo
+                novos = 0
+                while True:
+                    nos = self.ler_tela()
+                    campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+                    pendente = None
+                    for c in sorted(campos, key=lambda n: (n["y1"], n["x1"])):
+                        nome = self._nome_do_campo(c, nos)
+                        if nome in vistos:
+                            continue
+                        vistos.add(nome)
+                        novos += 1
+                        chave, valor = self._dado_do_campo(nome, dados)
+                        if not chave:
+                            nao_sei.append(c.get("hint") or nome[:30])
+                            continue
+                        if c.get("text") and c.get("text") != c.get("hint"):
+                            continue  # já preenchido: não mexe
+                        if valor:
+                            pendente = (c, chave, valor)
+                            break
+                    if not pendente:
+                        break
+                    c, chave, valor = pendente
+                    self._digitar_no_campo(c, self._sem_acento(valor))
+                    feitos.append(chave)
+                if not novos and volta:
+                    break  # rolou e não apareceu campo novo: chegou no fim
+                if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
+                    self.tecla(111)  # fecha o teclado para rolar a tela
+                    time.sleep(0.5)
+                alt = max((n["y1"] + n["h"] for n in nos), default=1600)
+                meio = str(max((n["x1"] + n["w"] for n in nos), default=720) // 2)
+                self.shell("input", "touchscreen", "swipe", meio, str(int(alt * 0.7)), meio,
+                           str(int(alt * 0.35)), "500")
+                time.sleep(0.8)
+            self.ui.put(("empresa_form", feitos, nao_sei))
+        except AdbErro as e:
+            self.ui.put(("empresa_form", None, str(e)))
+
     def preencher(self, tipo, texto, atraso_s, resumo, avancar):
         """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
         self.parar.clear()
         nos = self.ler_tela()
         campo = self.achar_campo(nos, tipo)
+        if tipo == "email" and not campo:
+            nos = self.ir_para_email(nos)
+            campo = self.achar_campo(nos, tipo)
         if not campo and any(n.get("focused") == "true" and "EditText" in n.get("class", "")
                              and self.de_outro_tipo(n, tipo) for n in nos):
             self.ui.put(("campo_errado", tipo))  # ex.: a senha iria parar no campo de e-mail
@@ -1817,6 +2160,138 @@ class Adb:
             time.sleep(0.6)
         return False
 
+    # Roleta desenhada, sem texto na tela (TikTok): só aparecem "Month picker", "Day picker", "Year picker"
+    # e o campo de cima com a data escolhida ("November 30, 2006"). Gira pelo tamanho da roleta e confere
+    # o valor no campo.
+    SELETORES_DATA = (("mes", r"month|m[eê]s"), ("dia", r"\bday|\bdia"), ("ano", r"year|\bano"))
+
+    @classmethod
+    def _seletores_data(cls, nos, mes_primeiro=False):
+        """{"dia"|"mes"|"ano": nó} das roletas sem texto, pelo nome (ou pela ordem do idioma)."""
+        rolos = [n for n in nos if re.search(r"SeekBar|NumberPicker|Picker", n.get("class", ""))
+                 and n.get("scrollable") == "true" and not n.get("text")]
+        out = {}
+        for n in rolos:
+            desc = " ".join(n.get(k, "") for k in ("content-desc", "resource-id")).lower()
+            for chave, padrao in cls.SELETORES_DATA:
+                if chave not in out and re.search(padrao, desc):
+                    out[chave] = n
+                    break
+        if not out and len(rolos) == 3:  # sem nome: vale a ordem da esquerda para a direita
+            ordem = ("mes", "dia", "ano") if mes_primeiro else ("dia", "mes", "ano")
+            out = dict(zip(ordem, sorted(rolos, key=lambda n: n["x"])))
+        return out
+
+    @classmethod
+    def _campo_data(cls, nos):
+        # Nunca o campo de telefone, e-mail, senha ou código (a data iria parar lá).
+        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"
+                  and not cls.de_outro_tipo(n, "data")]
+        return next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
+                     " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
+                    campos[0] if len(campos) == 1 else None)
+
+    @classmethod
+    def _data_do_texto(cls, texto, mes_primeiro=False):
+        """(dia, mês, ano) de "November 30, 2006", "30 de novembro de 2006" ou "30/11/2006", ou None."""
+        s = (texto or "").lower()
+        achou = re.search(r"\b(?:19|20)\d\d\b", s)
+        if not achou:
+            return None
+        resto = s[:achou.start()] + " " + s[achou.end():]
+        mes = next((v[1] for p in re.findall(r"[^\W\d_]+", resto)
+                    for v in [cls._valor_roleta(p)] if v and v[0] == "mes"), None)
+        nums = [int(x) for x in re.findall(r"\b\d{1,2}\b", resto)]
+        if mes:
+            dia = nums[0] if nums else 0
+        elif len(nums) >= 2:
+            mes, dia = (nums[0], nums[1]) if mes_primeiro else (nums[1], nums[0])
+        else:
+            return None
+        return (dia, mes, int(achou.group())) if 1 <= dia <= 31 and 1 <= mes <= 12 else None
+
+    def _girar_seletor(self, chave, alvo, mes_primeiro, tentativas=15):
+        """Gira a roleta sem texto até o campo da data mostrar `alvo` em `chave`."""
+        indice = {"dia": 0, "mes": 1, "ano": 2}[chave]
+        passo = antes = None
+        for _ in range(tentativas):
+            nos = self.ler_tela()
+            rolo = self._seletores_data(nos, mes_primeiro).get(chave)
+            campo = self._campo_data(nos)
+            data = self._data_do_texto(campo.get("text", ""), mes_primeiro) if campo else None
+            if not rolo or not data:
+                return False
+            valor = data[indice]
+            if valor == alvo:
+                return True
+            if antes:  # acerta o tamanho da linha pelo que o último arrasto andou
+                de, k, linhas = antes
+                andou = valor - de
+                if andou and (andou > 0) == (linhas > 0) and abs(andou) != k:
+                    passo = max(10, passo * k / abs(andou))
+            if passo is None:
+                passo = rolo["h"] / 3  # mostra 3 linhas: a de cima, a escolhida e a de baixo
+            alt = max((n["y1"] + n["h"] for n in nos), default=2000)
+            linhas = alvo - valor  # os valores crescem para baixo: arrastar para cima aumenta
+            if linhas > 0:
+                y0 = rolo["y1"] + rolo["h"] - passo / 2
+                k = min(linhas, max(1, int((y0 - 60) // passo)), 10)
+                y1 = y0 - k * passo
+            else:
+                y0 = rolo["y1"] + passo / 2
+                k = min(-linhas, max(1, int((alt - 60 - y0) // passo)), 10)
+                y1 = y0 + k * passo
+            self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]), str(int(y1)),
+                       str(300 + 150 * k))  # devagar: sem embalo, para parar no lugar certo
+            time.sleep(0.6)
+            antes = (valor, k, linhas)
+        return False
+
+    def _girar_rapido(self, alvos, mes_primeiro):
+        """Gira as roletas sem texto de uma vez: lê a tela, calcula quantas linhas falta em cada
+        roleta, faz todos os arrastos seguidos e só então confere (ler a tela leva ~2,5 s; arrastar, 0,1 s).
+        alvos = {"ano": 1997, "mes": 6, "dia": 14}. Devolve True se o campo mostrar a data certa."""
+        indice = {"dia": 0, "mes": 1, "ano": 2}
+        passos = {}  # tamanho da linha de cada roleta, acertado pelo que andou
+        plano = {}   # chave -> (valor antes, linhas pedidas) da última volta
+        for _ in range(4):
+            nos = self.ler_tela()
+            rolos = self._seletores_data(nos, mes_primeiro)
+            data = self._data_do_texto((self._campo_data(nos) or {}).get("text", ""), mes_primeiro)
+            if not data:
+                return False
+            if all(data[indice[k]] == v for k, v in alvos.items()):
+                return True
+            for chave, (antes, pedidas) in plano.items():
+                andou = data[indice[chave]] - antes
+                if andou and (andou > 0) == (pedidas > 0) and andou != pedidas:
+                    passos[chave] = max(10, passos[chave] * abs(pedidas) / abs(andou))
+            plano = {}
+            alt = max((n["y1"] + n["h"] for n in nos), default=2000)
+            for chave in ("ano", "mes", "dia"):  # o dia por último (vale para todo mês até 28)
+                rolo = rolos.get(chave)
+                if not rolo or chave not in alvos:
+                    continue
+                linhas = alvos[chave] - data[indice[chave]]  # os valores crescem para baixo
+                passo = passos.setdefault(chave, rolo["h"] / 2.9)  # 3 linhas, a do meio um pouco maior
+                if linhas:
+                    plano[chave] = (data[indice[chave]], linhas)
+                while linhas:
+                    if linhas > 0:  # arrasta para cima, da linha de baixo
+                        y0 = rolo["y1"] + rolo["h"] - passo / 2
+                        k = min(linhas, max(1, int((y0 - 60) // passo)))
+                        y1 = y0 - k * passo
+                    else:  # arrasta para baixo, da linha de cima
+                        y0 = rolo["y1"] + passo / 2
+                        k = min(-linhas, max(1, int((alt - 60 - y0) // passo)))
+                        y1 = y0 + k * passo
+                    self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]),
+                               str(int(y1)), str(300 + 150 * k))  # devagar: sem embalo, para no lugar certo
+                    linhas -= k if linhas > 0 else -k
+                    time.sleep(0.35)
+            time.sleep(0.3)
+        return False
+
     def por_data(self, dia, mes, ano, avancar):
         """Põe a data de nascimento: gira a roleta (dia/mês/ano) ou digita num campo de data.
         Manda ("data", ok, detalhe)."""
@@ -1827,8 +2302,43 @@ class Adb:
                     self.shell("getprop", "ro.product.locale").strip()
             except AdbErro:
                 local = ""
-            cols = self._colunas_roleta(nos, mes_primeiro=local.replace("_", "-").lower() == "en-us")
-            if cols:
+            mes_primeiro = local.replace("_", "-").lower() == "en-us"
+            cols = self._colunas_roleta(nos, mes_primeiro=mes_primeiro)
+            rolos = {} if cols else self._seletores_data(nos, mes_primeiro)
+            campo_data = self._campo_data(nos)
+            if rolos and campo_data:
+                # O campo começa vazio ("Birthday") até mexer numa roleta, pode ter texto digitado à mão
+                # (o TikTok não aceita) e só é reescrito quando uma roleta mexe. Desce o ano uma linha
+                # antes de tudo: o campo passa a mostrar a data das roletas, e é ela que vale.
+                if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
+                    self.tecla(111)  # Esc: fecha o teclado aberto (ele empurra a roleta de lugar)
+                    time.sleep(0.6)
+                    nos = self.ler_tela()
+                    rolos = self._seletores_data(nos, mes_primeiro) or rolos
+                rolo = rolos.get("ano") or next(iter(rolos.values()))
+                passo = rolo["h"] / 3
+                y0 = rolo["y1"] + passo / 2
+                self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]),
+                           str(int(y0 + passo)), "450")
+                time.sleep(0.8)
+                nos = self.ler_tela()
+                rolos = self._seletores_data(nos, mes_primeiro)
+                campo_data = self._campo_data(nos)
+            if rolos and campo_data and self._data_do_texto(campo_data.get("text", ""), mes_primeiro):
+                faltou = [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia"))
+                          if chave not in rolos]
+                if faltou:
+                    return self.ui.put(("data", False, "não achei a roleta do " + ", ".join(faltou)))
+                if not self._girar_rapido({"ano": ano, "mes": mes, "dia": dia}, mes_primeiro):
+                    # o jeito rápido não acertou: volta ao devagar, uma roleta por vez, conferindo cada arrasto
+                    faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"),
+                                                             ("dia", dia, "dia"))
+                              if not self._girar_seletor(chave, alvo, mes_primeiro)]
+                    final = self._data_do_texto((self._campo_data(self.ler_tela()) or {}).get("text", ""),
+                                                mes_primeiro)
+                    if faltou or final != (dia, mes, ano):
+                        return self.ui.put(("data", False, "não consegui acertar " + (", ".join(faltou) or "a data")))
+            elif cols:
                 xs = {k: g["x"] for k, g in cols.items()}
                 faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
                           if chave in cols and not self._girar_coluna(chave, alvo, xs[chave])]
@@ -1836,15 +2346,27 @@ class Adb:
                 if faltou:
                     return self.ui.put(("data", False, "não consegui acertar " + ", ".join(faltou)))
             else:
-                campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
-                campo = next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
-                              " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
-                             campos[0] if len(campos) == 1 else None)
+                campo = campo_data
                 if not campo:
-                    return self.ui.put(("data", False, "não achei a roleta nem o campo de data na tela"))
+                    return self.ui.put(("data", False, "esta não é a tela da data de nascimento"))
                 self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
                 time.sleep(0.4)
-                self.shell("input", "text", f"{dia:02d}{mes:02d}{ano}")
+                # Primeiro com o mês pelo nome em inglês ("June 14, 1997"), como o TikTok pede;
+                # se o campo não aceitar, só com números.
+                depois = None
+                for texto in (data_ingles(dia, mes, ano), f"{dia:02d}{mes:02d}{ano}"):
+                    atual = (self._campo_data(self.ler_tela()) or {}).get("text", "")
+                    if atual and atual != campo.get("hint", ""):  # já tinha algo escrito: apaga tudo antes
+                        self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+                        self.tecla(67)  # Delete
+                    self.shell("input", "text", texto.replace(" ", "%s"))
+                    time.sleep(0.5)
+                    escrito = (self._campo_data(self.ler_tela()) or {}).get("text", "")
+                    depois = self._data_do_texto(escrito, mes_primeiro)
+                    if depois == (dia, mes, ano) or (depois is None and escrito.strip()):
+                        break  # certo (ou o campo escreve de um jeito que não dá para ler: aceita)
+                else:
+                    return self.ui.put(("data", False, "o campo de data não aceitou a data digitada"))
             botao = ""
             if avancar:
                 time.sleep(0.8)
@@ -2363,6 +2885,24 @@ class Adb:
         self.shell("settings", "put", "global", "http_proxy", ":0")
         self.ui.put(("proxy", "removido"))
 
+    def vigiar_proxy(self):
+        """Se o emulador está com um proxy que morreu, ele fica sem internet (o Android não avisa).
+        Tira o proxy para voltar à internet do PC. Manda ("proxy", "caiu", proxy)."""
+        try:
+            atual = self.proxy_no_emulador()
+        except AdbErro:
+            return  # emulador desligado
+        if not atual or proxy_responde(atual) or not internet_no_pc():
+            return  # sem proxy, proxy vivo, ou o problema é a internet do PC
+        try:
+            if self.proxy_no_emulador() != atual:
+                return  # trocaram o proxy enquanto testava
+            self.shell("settings", "put", "global", "http_proxy", ":0")
+        except AdbErro:
+            return
+        registrar(f"proxy {atual} parou de funcionar: tirado do emulador (voltou à internet do PC)")
+        self.ui.put(("proxy", "caiu", atual))
+
     def ver_proxy(self):
         atual = self.proxy_no_emulador()
         self.ui.put(("proxy", "info", atual))
@@ -2395,6 +2935,9 @@ def pedir_api(api, token, caminho, dados=None, timeout=10):
     except urllib.error.HTTPError as e:
         if e.code == 401:
             raise ApiErro("token inválido", auth=True)
+        if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 530):  # 530 = túnel da Cloudflare desligado
+            raise ApiErro(f"servidor de e-mails desligado (erro {e.code}). "
+                          "Avise quem cuida do servidor. O painel tenta de novo sozinho.")
         raise ApiErro(f"o servidor respondeu HTTP {e.code}")
     except (urllib.error.URLError, OSError) as e:
         raise ApiErro(f"servidor fora do ar ({getattr(e, 'reason', e)})")
@@ -2623,6 +3166,7 @@ class Painel:
         self.textos = self.dados["textos"]
         self.ui = queue.Queue()
         self.adb = Adb(self.cfg, self.ui)
+        threading.Thread(target=self._vigiar_proxy, daemon=True).start()
         self.atalhos = None
         self.acoplador = None
         self.cartoes = []
@@ -2799,7 +3343,9 @@ class Painel:
                 elif msg[0] == "fotos_geradas" and self.pg:
                     self.pg.fotos_geradas(msg[1], msg[2])
                 elif msg[0] == "foto_enviada":
-                    aviso = "Foto no emulador. No app: trocar foto → Galeria, ela é a primeira."
+                    aviso = ("Imagem do CNPJ na galeria do emulador: no TikTok, anexe a primeira da galeria."
+                             if msg[1].startswith("cnpj_") else
+                             "Foto no emulador. No app: trocar foto → Galeria, ela é a primeira.")
                     self.status(aviso, "ok")
                     if self.pg:
                         self.pg.status(aviso, "ok")
@@ -2809,8 +3355,27 @@ class Painel:
                     self.erro_emails(msg[1], msg[2])
                 elif msg[0] == "email_ping" and self.pg:
                     self.pg.resposta_conexao(*msg[1:])
+                elif msg[0] == "empresa" and self.pg:
+                    self.pg.empresa_lida(*msg[1:])
+                elif msg[0] == "empresa_form":
+                    _, feitos, resto = msg
+                    if feitos is None:
+                        self.status(f"Não consegui preencher: {resto}.", "erro")
+                    elif feitos:
+                        self.status(f"Preenchi {len(feitos)} campo{'s' if len(feitos) != 1 else ''}: "
+                                    f"{', '.join(dict.fromkeys(feitos))}. Confira na tela e toque em Enviar.", "ok")
+                    else:
+                        self.status("Não achei campo da empresa vazio nesta tela. Abra o formulário de verificação "
+                                    "do TikTok e tente de novo.", "erro")
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
+                elif msg[0] == "login":
+                    _, ok, detalhe = msg
+                    if ok:
+                        self.status("E-mail e senha postos" + (f" e toquei em {detalhe.capitalize()}." if detalhe
+                                                               else ". Toque em Log in."), "ok")
+                    else:
+                        self.status(f"Não consegui entrar: {detalhe}.", "erro")
                 elif msg[0] == "data":
                     _, ok, detalhe = msg
                     if ok:
@@ -3211,6 +3776,17 @@ class Painel:
                          args=(list(self.cfg["proxies"]), self.cfg["proxy_atual"], aleatorio, renovar,
                                baixar)).start()
 
+    def _vigiar_proxy(self):
+        """Thread: a cada minuto confere se o proxy do emulador ainda funciona (tira se morreu)."""
+        time.sleep(15)
+        while True:
+            if not self.trocando_proxy:
+                try:
+                    self.adb.vigiar_proxy()
+                except Exception:
+                    registrar("ERRO ao conferir o proxy", sys.exc_info())
+            time.sleep(60)
+
     def menu_proxy(self, widget):
         m = self.novo_menu()
         m.add_command(label="Próximo proxy", command=self.trocar_proxy)
@@ -3251,6 +3827,11 @@ class Painel:
             self.cfg["proxy_atual"] = ""
             self.salvar()
             self.status("Proxy removido: o emulador voltou ao IP normal.", "ok")
+        elif msg[1] == "caiu":
+            self.cfg["proxy_atual"] = ""
+            self.salvar()
+            self.status(f"O proxy {msg[2]} parou e o emulador ficou sem internet. Tirei o proxy: "
+                        "agora ele usa a internet do PC.", "ok")
         elif msg[1] == "info":
             self.status(f"Proxy no emulador: {msg[2] or 'nenhum (IP normal)'}.", "ok")
             if msg[2] != self.cfg["proxy_atual"]:
@@ -4203,7 +4784,7 @@ class Painel:
 # ---------------------------------------------------------------- janela de gravações
 
 ABAS = (("gravacoes", "Gravações"), ("emails", "E-mails"), ("senhas", "Senhas"),
-        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"))
+        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"), ("empresa", "Empresa"))
 DICAS_ABA = {
     "gravacoes": "Clique numa gravação para usá-la antes das mensagens. ▶ faz o replay.",
     "emails": "Colar e-mail, Colar código ou clique num e-mail para colar no emulador.",
@@ -4211,6 +4792,7 @@ DICAS_ABA = {
     "contas": "Guarde o e-mail e a senha de cada conta criada. Os botões colam no emulador.",
     "bio": "Clique numa frase para colar no emulador. Sortear escolhe uma para você.",
     "fotos": "Clique numa foto para mandá-la à galeria do emulador.",
+    "empresa": "Ponha a imagem do comprovante de CNPJ: o painel lê os dados e cada um ganha um botão Colar.",
 }
 
 
@@ -5077,6 +5659,8 @@ class PainelGravacoes:
     def menu_login(self, e, i):
         c = self.cfg["contas"][i]
         m = self.p.novo_menu()
+        m.add_command(label="Entrar no TikTok com esta conta", command=lambda: self.entrar_conta(c))
+        m.add_separator()
         m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
         m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
         m.add_separator()
@@ -5086,6 +5670,13 @@ class PainelGravacoes:
         m.add_command(label="Editar…", command=lambda: self.editar_conta(i))
         m.add_command(label="Apagar", command=lambda: self.apagar_conta(i))
         m.tk_popup(e.x_root, e.y_root)
+
+    def entrar_conta(self, c):
+        if not (c.get("email") and c.get("senha")):
+            self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
+            return
+        self.p.adb.agendar(self.p.adb.entrar_conta, c["email"], c["senha"])
+        self.status(f"Entrando no TikTok com {c['email']}… não mexa no emulador.")
 
     def cartao_login(self, pai, i, c):
         p, t = self.p, self.p.t
@@ -5124,6 +5715,9 @@ class PainelGravacoes:
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         p.botao(botoes, "Colar senha", lambda: self.colar(c["senha"], "senha"), "primario",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
+        p.botao(botoes, "▶ Entrar no TikTok", lambda: self.entrar_conta(c), "primario",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=0, columnspan=2, sticky="ew",
+                                                                 pady=(4, 0))
         for wdg in (corpo, topo, onde, quando, email, linha, senha):
             wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
 
@@ -5150,6 +5744,16 @@ class PainelGravacoes:
         m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
         self.popup(m, widget)
 
+    @staticmethod
+    def dominio_de(email):
+        """"gmail.com" de "fulano@gmail.com" ("sem e-mail" se não houver @)."""
+        return email.rsplit("@", 1)[1].strip().lower() if "@" in email else "sem e-mail"
+
+    def filtrar_dominio(self, dominio):
+        self.cfg["contas_dominio"] = dominio
+        self.p.salvar()
+        self.construir()
+
     def construir_contas(self):
         if self.assist:
             return self.construir_assistente()
@@ -5171,6 +5775,24 @@ class PainelGravacoes:
         p.botao(linha2, "🗑 Excluir contas…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
             row=0, column=1, sticky="ew")
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        # Separadas pelo fim do e-mail (gmail.com, outlook.com...): um botão por grupo.
+        dominios = {}
+        for c in contas:
+            dominios.setdefault(self.dominio_de(c.get("email", "")), 0)
+            dominios[self.dominio_de(c.get("email", ""))] += 1
+        filtro = self.cfg.get("contas_dominio") or ""
+        if filtro not in dominios:
+            filtro = ""
+        if len(dominios) > 1:
+            grupos = tk.Frame(w, bg=t["bg"])
+            grupos.pack(fill="x", padx=14, pady=(0, 6))
+            grupos.columnconfigure((0, 1), weight=1, uniform="d")
+            opcoes = [("", f"Todas ({n})")] + [(d, f"{d} ({q})") for d, q in sorted(dominios.items())]
+            for k, (d, rotulo) in enumerate(opcoes):
+                p.botao(grupos, rotulo, lambda d=d: self.filtrar_dominio(d),
+                        "primario" if d == filtro else "neutro",
+                        fonte=p.fonte(-4, "bold" if d == filtro else "normal"),
+                        pady=3, padx=4).grid(row=k // 2, column=k % 2, sticky="ew", padx=(0, 4), pady=(0, 4))
         lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
         if not contas:
             tk.Label(lista, text="Nenhuma conta ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
@@ -5178,7 +5800,8 @@ class PainelGravacoes:
             tk.Label(lista, text="Depois de criar uma conta, clique em\n+ Guardar conta.", font=p.fonte(-3),
                      bg=t["bg"], fg=t["muted"]).pack()
         for i, c in enumerate(contas):
-            self.cartao_login(lista, i, c)
+            if not filtro or self.dominio_de(c.get("email", "")) == filtro:
+                self.cartao_login(lista, i, c)
         teclas = self.resumo_teclas()
         self.nota_rodape(lista, (f"Teclas: {teclas}. " if teclas else "") +
                          "Ficam guardadas só neste PC, no textos.json, sem proteção: não mande esse arquivo "
@@ -5379,7 +6002,7 @@ class PainelGravacoes:
             self.senhas_visiveis.clear()
         conta.update(email=a["email"], senha=a["senha"], onde=a["onde"])
         if "data" in a["feitos"]:
-            conta["nascimento"] = "{:02d}/{:02d}/{}".format(*a["data"])
+            conta["nascimento"] = data_ingles(*a["data"])
         self.p.salvar()
 
     def assistente_fazer(self, passo):
@@ -5390,7 +6013,7 @@ class PainelGravacoes:
         if passo == "data":
             dia, mes, ano = a["data"]
             self.p.adb.agendar(self.p.adb.por_data, dia, mes, ano, self.cfg.get("avancar_sozinho", True))
-            self.status(f"Pondo a data {dia:02d}/{mes:02d}/{ano}… não mexa no emulador.")
+            self.status(f"Pondo a data {data_ingles(dia, mes, ano)}… não mexa no emulador.")
         elif passo == "email":
             if not a["email"].strip():
                 self.status("Escolha ou escreva o e-mail primeiro.", "erro")
@@ -5540,7 +6163,7 @@ class PainelGravacoes:
         if not atual:
             resumo = {"email": a["email"], "senha": a["senha"] if feito else "", "codigo": a["codigo"],
                       "bio": a["bio"] if feito else "", "foto": a["foto"] if feito else "",
-                      "data": "{:02d}/{:02d}/{}".format(*a["data"])}[chave]
+                      "data": data_ingles(*a["data"])}[chave]
             if resumo:
                 r = tk.Label(corpo, text=resumo, font=p.fonte(-5), bg=t["surface"], fg=t["muted"], anchor="w",
                              justify="left", wraplength=200)
@@ -5551,7 +6174,7 @@ class PainelGravacoes:
             return
         principal, secundario = None, None
         if chave == "data":
-            tk.Label(corpo, text="{:02d}/{:02d}/{}".format(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
+            tk.Label(corpo, text=data_ingles(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
                      fg=t["text"], anchor="w").pack(fill="x", pady=(2, 2))
             dica = tk.Label(corpo, text="O painel gira a roleta de dia, mês e ano da tela de aniversário. "
                             "Se não der, ponha esta data à mão.", font=p.fonte(-6), bg=t["surface"],
@@ -5959,6 +6582,163 @@ class PainelGravacoes:
                          "nova. No app, troque a foto de perfil e escolha a primeira da galeria. "
                          "Botão direito: abrir ou apagar do banco.")
         self.status(self.status_txt, self.status_tipo)
+
+    # --- aba Empresa: comprovante de CNPJ (imagem) → dados com botão Colar
+
+    def construir_empresa(self):
+        p, t, w = self.p, self.p.t, self.win
+        empresas = self.cfg.setdefault("empresas", [])
+        lendo = getattr(self, "lendo_empresa", False)
+        sub = self.subtitulo("Dados da empresa para a conta profissional · "
+                             f"{len(empresas)} empresa{'s' if len(empresas) != 1 else ''}")
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        p.botao(acoes, "Lendo a imagem…" if lendo else "+ Imagem do CNPJ", self.adicionar_empresa, "primario",
+                fonte=p.fonte(-1, "bold"), pady=8).pack(fill="x")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
+        if not empresas:
+            tk.Label(lista, text="Nenhuma empresa ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
+                pady=(40, 4))
+            tk.Label(lista, text="Clique em + Imagem do CNPJ e escolha\no comprovante (PNG ou JPG).",
+                     font=p.fonte(-3), bg=t["bg"], fg=t["muted"]).pack()
+        for i, e in enumerate(empresas):
+            borda = tk.Frame(lista, bg=t["border"])
+            borda.pack(fill="x", pady=(0, 8))
+            corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8)
+            corpo.pack(fill="both", padx=1, pady=1)
+            dados = e.get("dados") or []
+            nome = next((v for k, v in dados if k == "Razão social"), "") or formatar_cnpj(e.get("cnpj", ""))
+            titulo = tk.Label(corpo, text=nome, font=p.fonte(-2, "bold"), bg=t["surface"], fg=t["text"],
+                              anchor="w", justify="left", wraplength=220)
+            titulo.pack(fill="x")
+            self.descricoes.append(titulo)
+            for wdg in (corpo, titulo):
+                wdg.bind("<Button-3>", lambda ev, i=i: self.menu_uma_empresa(ev, i))
+            if dados:
+                p.botao(corpo, "✎ Preencher sozinho", lambda i=i: self.preencher_form_empresa(i),
+                        "primario", fonte=p.fonte(-2, "bold"), pady=6).pack(fill="x", pady=(6, 0))
+            if e.get("imagem") and os.path.exists(os.path.join(DIR_EMPRESA, e["imagem"])):
+                p.botao(corpo, "Mandar a imagem para a galeria", lambda i=i: self.mandar_cnpj_galeria(i),
+                        "primario", fonte=p.fonte(-4, "bold"), pady=4).pack(fill="x", pady=(6, 4))
+            for rotulo, valor in dados:
+                linha = tk.Frame(corpo, bg=t["surface"])
+                linha.pack(fill="x", pady=(2, 0))
+                p.botao(linha, "Colar", lambda v=valor, r=rotulo: self.colar(v, r, direto=True), "primario",
+                        fonte=p.fonte(-5, "bold"), pady=2, padx=6).pack(side="right", anchor="n", padx=(6, 0))
+                tk.Label(linha, text=rotulo, font=p.fonte(-6), bg=t["surface"], fg=t["muted"],
+                         anchor="w").pack(fill="x")
+                v = tk.Label(linha, text=valor, font=p.fonte(-4), bg=t["surface"], fg=t["text"], anchor="w",
+                             justify="left", wraplength=170)
+                v.pack(fill="x")
+                self.descricoes.append(v)
+        self.nota_rodape(lista, "Use o comprovante verdadeiro (site da Receita Federal → Comprovante de Inscrição "
+                         "e Situação Cadastral). Os dados vêm do cadastro público do CNPJ. Botão direito numa "
+                         "empresa: ler de novo ou apagar.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def menu_empresa(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="+ Imagem do CNPJ…", command=self.adicionar_empresa)
+        m.add_command(label="Abrir a pasta das imagens", command=lambda: self.p.abrir_arquivo(
+            os.makedirs(DIR_EMPRESA, exist_ok=True) or DIR_EMPRESA))
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def menu_uma_empresa(self, ev, i):
+        m = self.p.novo_menu()
+        m.add_command(label="Ler os dados de novo", command=lambda: self.ler_empresa(i))
+        m.add_command(label="Apagar", command=lambda: self.apagar_empresa(i))
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def adicionar_empresa(self):
+        if getattr(self, "lendo_empresa", False):
+            return
+        caminho = filedialog.askopenfilename(
+            parent=self.win, title="Imagem do comprovante de CNPJ",
+            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Todos os arquivos", "*.*")])
+        if not caminho:
+            return
+        os.makedirs(DIR_EMPRESA, exist_ok=True)
+        nome = f"cnpj_{time.strftime('%Y%m%d_%H%M%S')}.png"  # o TikTok pede PNG
+        destino = os.path.join(DIR_EMPRESA, nome)
+        try:
+            if Image is not None:
+                with Image.open(caminho) as img:
+                    img.convert("RGB").save(destino, "PNG")
+            elif caminho.lower().endswith(".png"):
+                shutil.copyfile(caminho, destino)
+            else:
+                self.status("Sem o Pillow só dá para usar imagem PNG.", "erro")
+                return
+        except Exception as e:
+            self.status(f"Não consegui abrir a imagem: {e}", "erro")
+            return
+        self.cfg.setdefault("empresas", []).append({"imagem": nome, "cnpj": "", "dados": [],
+                                                    "quando": time.strftime("%d/%m/%Y %H:%M")})
+        self.p.salvar()
+        self.ler_empresa(len(self.cfg["empresas"]) - 1)
+
+    def ler_empresa(self, i):
+        e = self.cfg["empresas"][i]
+        self.lendo_empresa = True
+        self.status("Lendo a imagem do CNPJ…")
+        self.construir()
+        fila = self.p.ui
+
+        def trabalho():
+            try:
+                cnpjs = achar_cnpjs(ler_texto_imagem(os.path.join(DIR_EMPRESA, e["imagem"])))
+                if not cnpjs:
+                    return fila.put(("empresa", e, False, "Não achei o número do CNPJ na imagem. Use uma imagem "
+                                                          "mais nítida do comprovante."))
+                try:
+                    dados = dados_do_cnpj(cnpjs[0])
+                except OSError as erro:
+                    dados = [("CNPJ", formatar_cnpj(cnpjs[0]))]
+                    return fila.put(("empresa", e, (cnpjs[0], dados), f"Li o CNPJ, mas {erro}. "
+                                                                      "Botão direito → Ler de novo."))
+                fila.put(("empresa", e, (cnpjs[0], dados), ""))
+            except Exception as erro:
+                registrar("ERRO ao ler a imagem do CNPJ", sys.exc_info())
+                fila.put(("empresa", e, False, f"Não consegui ler a imagem: {erro}"))
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def empresa_lida(self, e, resultado, aviso):
+        self.lendo_empresa = False
+        if resultado:
+            e["cnpj"], e["dados"] = resultado[0], [list(x) for x in resultado[1]]
+            self.p.salvar()
+        self.status(aviso or "Dados da empresa prontos: cada um tem o seu botão Colar.", "erro" if aviso else "ok")
+        if self.cfg.get("aba_direita") == "empresa":
+            self.construir()
+
+    def preencher_form_empresa(self, i):
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        self.p.adb.agendar(self.p.adb.preencher_empresa, self.cfg["empresas"][i].get("dados") or [])
+        self.status("Preenchendo o formulário com os dados do CNPJ… não mexa no emulador.")
+
+    def mandar_cnpj_galeria(self, i):
+        caminho = os.path.join(DIR_EMPRESA, self.cfg["empresas"][i]["imagem"])
+        self.p.adb.agendar(self.p.adb.enviar_foto, caminho)
+        self.status("Mandando a imagem do CNPJ para a galeria do emulador…")
+
+    def apagar_empresa(self, i):
+        e = self.cfg["empresas"][i]
+        nome = next((v for k, v in e.get("dados") or [] if k == "Razão social"), "") or "esta empresa"
+        if not messagebox.askyesno("Apagar", f"Apagar {nome} do painel?", parent=self.win):
+            return
+        try:
+            os.remove(os.path.join(DIR_EMPRESA, e["imagem"]))
+        except OSError:
+            pass
+        del self.cfg["empresas"][i]
+        self.p.salvar()
+        self.construir()
 
     def menu_emails(self, widget):
         m = self.p.novo_menu()
@@ -6624,7 +7404,8 @@ class PainelGravacoes:
         cab = tk.Frame(w, bg=t["bg"])
         cab.pack(fill="x", padx=14, pady=(12, 0))
         menus = {"gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
-                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos}
+                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos,
+                 "empresa": self.menu_empresa}
         mais = p.botao(cab, "⋯", lambda: menus.get(aba, self.menu_geral)(mais), "icone", fonte=p.fonte(2),
                        padx=4, pady=0)
         mais.pack(side="right", anchor="n")  # empacotado antes das abas: nunca fica de fora da janela
@@ -6640,7 +7421,8 @@ class PainelGravacoes:
                      pady=(0 if n < 3 else 1, 0))
             lbl.bind("<Button-1>", lambda e, c=chave: self.mudar_aba(c))
         construtores = {"emails": self.construir_emails, "senhas": self.construir_senhas,
-                        "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos}
+                        "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos,
+                        "empresa": self.construir_empresa}
         if aba in construtores:
             return construtores[aba]()
         ativa = self.cfg.get("gravacao_ativa")
