@@ -1919,6 +1919,104 @@ class Adb:
         except AdbErro as e:
             self.ui.put(("login", False, str(e)))
 
+    # --- formulário de verificação da empresa (aba Empresa → Preencher sozinho)
+
+    # Campo da tela → dado do CNPJ. Vale o primeiro padrão que bater no nome do campo
+    # (dica, rótulo em cima dele, id). A ordem importa: "business name" antes de "name".
+    CAMPOS_EMPRESA = (
+        ("CNPJ", r"cnpj|registration|registro|inscri[çc][ãa]o|tax ?id|business (id|number)|company (number|id)"
+                 r"|license number|n[úu]mero da empresa"),
+        ("E-mail", r"e-?mail"),
+        ("Telefone", r"phone|telefone|celular|contact number|n[úu]mero de contato"),
+        ("CEP", r"\bcep\b|postal|zip"),
+        ("Nome fantasia", r"fantasia|trade ?name|brand name|nome comercial|\bdba\b"),
+        ("Razão social", r"raz[ãa]o social|legal (business |entity |company )?name|business name|company name"
+                         r"|nome (da |de )?empresa|nome empresarial|entity name|registered name"),
+        ("Bairro", r"bairro|district|neighbo"),
+        ("Cidade", r"\bcity\b|cidade|munic[íi]pio"),
+        ("UF", r"\bstate\b|estado|\buf\b|province|prov[íi]ncia"),
+        ("Endereço", r"address|endere[çc]o|street|logradouro|\brua\b"),
+    )
+
+    @staticmethod
+    def _sem_acento(texto):
+        """O `input text` do Android não digita acento: "São Paulo" vira "Sao Paulo"."""
+        import unicodedata
+        return "".join(c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c))
+
+    def _nome_do_campo(self, campo, nos):
+        """Dica, id e o rótulo escrito logo acima (ou à esquerda) do campo."""
+        partes = [campo.get(k, "") for k in ("hint", "resource-id", "content-desc")]
+        if campo.get("text") and campo.get("text") == campo.get("hint"):
+            partes.append(campo["text"])
+        rotulos = [n for n in nos if "TextView" in n.get("class", "") and n.get("text")
+                   and 0 <= campo["y1"] - (n["y1"] + n["h"]) <= 120
+                   and n["x1"] < campo["x1"] + campo["w"] and n["x1"] + n["w"] > campo["x1"]]
+        if rotulos:
+            partes.append(max(rotulos, key=lambda n: n["y1"])["text"])  # o mais perto, logo acima
+        return " ".join(partes).lower()
+
+    def _dado_do_campo(self, nome, dados):
+        for chave, padrao in self.CAMPOS_EMPRESA:
+            if re.search(padrao, nome):
+                return chave, dados.get(chave, "")
+        return None, ""
+
+    def preencher_empresa(self, lista_dados):
+        """Preenche os campos do formulário que está na tela com os dados do CNPJ (só os vazios e só os
+        que ele reconhece). Desce a tela para achar os de baixo. Não toca em Enviar.
+        Manda ("empresa_form", preenchidos, nao_reconhecidos)."""
+        dados = {k: v for k, v in lista_dados}
+        if "Cidade" in dados and " - " in dados["Cidade"]:  # "SAO PAULO - SP": cidade e UF separadas
+            dados["Cidade"], dados["UF"] = dados["Cidade"].rsplit(" - ", 1)
+        if "CNPJ" in dados:
+            dados["CNPJ"] = re.sub(r"\D", "", dados["CNPJ"])  # formulário costuma querer só os números
+        if "Telefone" in dados:
+            dados["Telefone"] = re.sub(r"\D", "", dados["Telefone"])
+        if "CEP" in dados:
+            dados["CEP"] = re.sub(r"\D", "", dados["CEP"])
+        try:
+            feitos, nao_sei, vistos = [], [], set()
+            for volta in range(4):  # a tela e até 3 roladas para baixo
+                novos = 0
+                while True:
+                    nos = self.ler_tela()
+                    campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+                    pendente = None
+                    for c in sorted(campos, key=lambda n: (n["y1"], n["x1"])):
+                        nome = self._nome_do_campo(c, nos)
+                        if nome in vistos:
+                            continue
+                        vistos.add(nome)
+                        novos += 1
+                        chave, valor = self._dado_do_campo(nome, dados)
+                        if not chave:
+                            nao_sei.append(c.get("hint") or nome[:30])
+                            continue
+                        if c.get("text") and c.get("text") != c.get("hint"):
+                            continue  # já preenchido: não mexe
+                        if valor:
+                            pendente = (c, chave, valor)
+                            break
+                    if not pendente:
+                        break
+                    c, chave, valor = pendente
+                    self._digitar_no_campo(c, self._sem_acento(valor))
+                    feitos.append(chave)
+                if not novos and volta:
+                    break  # rolou e não apareceu campo novo: chegou no fim
+                if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
+                    self.tecla(111)  # fecha o teclado para rolar a tela
+                    time.sleep(0.5)
+                alt = max((n["y1"] + n["h"] for n in nos), default=1600)
+                meio = str(max((n["x1"] + n["w"] for n in nos), default=720) // 2)
+                self.shell("input", "touchscreen", "swipe", meio, str(int(alt * 0.7)), meio,
+                           str(int(alt * 0.35)), "500")
+                time.sleep(0.8)
+            self.ui.put(("empresa_form", feitos, nao_sei))
+        except AdbErro as e:
+            self.ui.put(("empresa_form", None, str(e)))
+
     def preencher(self, tipo, texto, atraso_s, resumo, avancar):
         """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
         self.parar.clear()
@@ -3259,6 +3357,16 @@ class Painel:
                     self.pg.resposta_conexao(*msg[1:])
                 elif msg[0] == "empresa" and self.pg:
                     self.pg.empresa_lida(*msg[1:])
+                elif msg[0] == "empresa_form":
+                    _, feitos, resto = msg
+                    if feitos is None:
+                        self.status(f"Não consegui preencher: {resto}.", "erro")
+                    elif feitos:
+                        self.status(f"Preenchi {len(feitos)} campo{'s' if len(feitos) != 1 else ''}: "
+                                    f"{', '.join(dict.fromkeys(feitos))}. Confira na tela e toque em Enviar.", "ok")
+                    else:
+                        self.status("Não achei campo da empresa vazio nesta tela. Abra o formulário de verificação "
+                                    "do TikTok e tente de novo.", "erro")
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
                 elif msg[0] == "login":
@@ -6508,6 +6616,9 @@ class PainelGravacoes:
             self.descricoes.append(titulo)
             for wdg in (corpo, titulo):
                 wdg.bind("<Button-3>", lambda ev, i=i: self.menu_uma_empresa(ev, i))
+            if dados:
+                p.botao(corpo, "✎ Preencher sozinho", lambda i=i: self.preencher_form_empresa(i),
+                        "primario", fonte=p.fonte(-2, "bold"), pady=6).pack(fill="x", pady=(6, 0))
             if e.get("imagem") and os.path.exists(os.path.join(DIR_EMPRESA, e["imagem"])):
                 p.botao(corpo, "Mandar a imagem para a galeria", lambda i=i: self.mandar_cnpj_galeria(i),
                         "primario", fonte=p.fonte(-4, "bold"), pady=4).pack(fill="x", pady=(6, 4))
@@ -6603,6 +6714,13 @@ class PainelGravacoes:
         self.status(aviso or "Dados da empresa prontos: cada um tem o seu botão Colar.", "erro" if aviso else "ok")
         if self.cfg.get("aba_direita") == "empresa":
             self.construir()
+
+    def preencher_form_empresa(self, i):
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        self.p.adb.agendar(self.p.adb.preencher_empresa, self.cfg["empresas"][i].get("dados") or [])
+        self.status("Preenchendo o formulário com os dados do CNPJ… não mexa no emulador.")
 
     def mandar_cnpj_galeria(self, i):
         caminho = os.path.join(DIR_EMPRESA, self.cfg["empresas"][i]["imagem"])
