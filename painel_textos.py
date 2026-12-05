@@ -1971,12 +1971,37 @@ class Adb:
             cols = self._colunas_roleta(nos, mes_primeiro=mes_primeiro)
             rolos = {} if cols else self._seletores_data(nos, mes_primeiro)
             campo_data = self._campo_data(nos)
+            if rolos and campo_data:
+                # O campo começa vazio ("Birthday") até mexer numa roleta, pode ter texto digitado à mão
+                # (o TikTok não aceita) e só é reescrito quando uma roleta mexe. Desce o ano uma linha
+                # antes de tudo: o campo passa a mostrar a data das roletas, e é ela que vale.
+                if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
+                    self.tecla(111)  # Esc: fecha o teclado aberto (ele empurra a roleta de lugar)
+                    time.sleep(0.6)
+                    nos = self.ler_tela()
+                    rolos = self._seletores_data(nos, mes_primeiro) or rolos
+                rolo = rolos.get("ano") or next(iter(rolos.values()))
+                passo = rolo["h"] / 3
+                y0 = rolo["y1"] + passo / 2
+                self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]),
+                           str(int(y0 + passo)), "450")
+                time.sleep(0.8)
+                nos = self.ler_tela()
+                rolos = self._seletores_data(nos, mes_primeiro)
+                campo_data = self._campo_data(nos)
             if rolos and campo_data and self._data_do_texto(campo_data.get("text", ""), mes_primeiro):
-                faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
-                          if chave in rolos and not self._girar_seletor(chave, alvo, mes_primeiro)]
-                faltou += [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia")) if chave not in rolos]
-                if faltou:
-                    return self.ui.put(("data", False, "não consegui acertar " + ", ".join(faltou)))
+                for _ in range(2):  # gira e confere; se não bateu (ex.: um rolo pulou), mais uma volta
+                    faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"),
+                                                             ("dia", dia, "dia"))
+                              if chave in rolos and not self._girar_seletor(chave, alvo, mes_primeiro)]
+                    faltou += [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia"))
+                               if chave not in rolos]
+                    final = self._data_do_texto((self._campo_data(self.ler_tela()) or {}).get("text", ""),
+                                                mes_primeiro)
+                    if not faltou and final == (dia, mes, ano):
+                        break
+                else:
+                    return self.ui.put(("data", False, "não consegui acertar " + (", ".join(faltou) or "a data")))
             elif cols:
                 xs = {k: g["x"] for k, g in cols.items()}
                 faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
