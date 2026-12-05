@@ -2047,6 +2047,51 @@ class Adb:
             antes = (valor, k, linhas)
         return False
 
+    def _girar_rapido(self, alvos, mes_primeiro):
+        """Gira as roletas sem texto de uma vez: lê a tela, calcula quantas linhas falta em cada
+        roleta, faz todos os arrastos seguidos e só então confere (ler a tela leva ~2,5 s; arrastar, 0,1 s).
+        alvos = {"ano": 1997, "mes": 6, "dia": 14}. Devolve True se o campo mostrar a data certa."""
+        indice = {"dia": 0, "mes": 1, "ano": 2}
+        passos = {}  # tamanho da linha de cada roleta, acertado pelo que andou
+        plano = {}   # chave -> (valor antes, linhas pedidas) da última volta
+        for _ in range(4):
+            nos = self.ler_tela()
+            rolos = self._seletores_data(nos, mes_primeiro)
+            data = self._data_do_texto((self._campo_data(nos) or {}).get("text", ""), mes_primeiro)
+            if not data:
+                return False
+            if all(data[indice[k]] == v for k, v in alvos.items()):
+                return True
+            for chave, (antes, pedidas) in plano.items():
+                andou = data[indice[chave]] - antes
+                if andou and (andou > 0) == (pedidas > 0) and andou != pedidas:
+                    passos[chave] = max(10, passos[chave] * abs(pedidas) / abs(andou))
+            plano = {}
+            alt = max((n["y1"] + n["h"] for n in nos), default=2000)
+            for chave in ("ano", "mes", "dia"):  # o dia por último (vale para todo mês até 28)
+                rolo = rolos.get(chave)
+                if not rolo or chave not in alvos:
+                    continue
+                linhas = alvos[chave] - data[indice[chave]]  # os valores crescem para baixo
+                passo = passos.setdefault(chave, rolo["h"] / 2.9)  # 3 linhas, a do meio um pouco maior
+                if linhas:
+                    plano[chave] = (data[indice[chave]], linhas)
+                while linhas:
+                    if linhas > 0:  # arrasta para cima, da linha de baixo
+                        y0 = rolo["y1"] + rolo["h"] - passo / 2
+                        k = min(linhas, max(1, int((y0 - 60) // passo)))
+                        y1 = y0 - k * passo
+                    else:  # arrasta para baixo, da linha de cima
+                        y0 = rolo["y1"] + passo / 2
+                        k = min(-linhas, max(1, int((alt - 60 - y0) // passo)))
+                        y1 = y0 + k * passo
+                    self.shell("input", "touchscreen", "swipe", str(rolo["x"]), str(int(y0)), str(rolo["x"]),
+                               str(int(y1)), str(300 + 150 * k))  # devagar: sem embalo, para no lugar certo
+                    linhas -= k if linhas > 0 else -k
+                    time.sleep(0.35)
+            time.sleep(0.3)
+        return False
+
     def por_data(self, dia, mes, ano, avancar):
         """Põe a data de nascimento: gira a roleta (dia/mês/ano) ou digita num campo de data.
         Manda ("data", ok, detalhe)."""
@@ -2080,18 +2125,19 @@ class Adb:
                 rolos = self._seletores_data(nos, mes_primeiro)
                 campo_data = self._campo_data(nos)
             if rolos and campo_data and self._data_do_texto(campo_data.get("text", ""), mes_primeiro):
-                for _ in range(2):  # gira e confere; se não bateu (ex.: um rolo pulou), mais uma volta
+                faltou = [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia"))
+                          if chave not in rolos]
+                if faltou:
+                    return self.ui.put(("data", False, "não achei a roleta do " + ", ".join(faltou)))
+                if not self._girar_rapido({"ano": ano, "mes": mes, "dia": dia}, mes_primeiro):
+                    # o jeito rápido não acertou: volta ao devagar, uma roleta por vez, conferindo cada arrasto
                     faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"),
                                                              ("dia", dia, "dia"))
-                              if chave in rolos and not self._girar_seletor(chave, alvo, mes_primeiro)]
-                    faltou += [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia"))
-                               if chave not in rolos]
+                              if not self._girar_seletor(chave, alvo, mes_primeiro)]
                     final = self._data_do_texto((self._campo_data(self.ler_tela()) or {}).get("text", ""),
                                                 mes_primeiro)
-                    if not faltou and final == (dia, mes, ano):
-                        break
-                else:
-                    return self.ui.put(("data", False, "não consegui acertar " + (", ".join(faltou) or "a data")))
+                    if faltou or final != (dia, mes, ano):
+                        return self.ui.put(("data", False, "não consegui acertar " + (", ".join(faltou) or "a data")))
             elif cols:
                 xs = {k: g["x"] for k, g in cols.items()}
                 faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
