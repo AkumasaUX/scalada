@@ -2574,6 +2574,9 @@ def pedir_api(api, token, caminho, dados=None, timeout=10):
     except urllib.error.HTTPError as e:
         if e.code == 401:
             raise ApiErro("token inválido", auth=True)
+        if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 530):  # 530 = túnel da Cloudflare desligado
+            raise ApiErro(f"servidor de e-mails desligado (erro {e.code}). "
+                          "Avise quem cuida do servidor. O painel tenta de novo sozinho.")
         raise ApiErro(f"o servidor respondeu HTTP {e.code}")
     except (urllib.error.URLError, OSError) as e:
         raise ApiErro(f"servidor fora do ar ({getattr(e, 'reason', e)})")
