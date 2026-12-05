@@ -159,6 +159,25 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   conta** abre a ficha: o ▾ do e-mail lista as contas da aba E-mails, e **Gerar** cria uma senha nova. Cada
   conta tem **Colar e-mail** e **Colar senha**. A senha aparece como •••• até clicar em "ver / esconder".
   Botão direito: copiar, editar ou apagar. Fica no `textos.json` sem proteção.
+  - **▶ Entrar no TikTok** (em cada conta): abre o TikTok e faz o login sozinho (Add another account → Use
+    phone / email / username → Email / Username → e-mail → Continue → senha → Log in). Senhas com símbolos
+    funcionam. Se o TikTok já estiver com uma conta entrada, avisa para sair dela antes.
+  - **Grupos por e-mail:** com contas de finais diferentes, aparecem botões **Todas**, **gmail.com**,
+    **outlook.com**… que mostram só as contas daquele final (`contas_dominio` no `textos.json`).
+- **Aba Empresa:** **+ Imagem do CNPJ** recebe o comprovante (PNG ou JPG, salvo em PNG na pasta `empresa`).
+  O leitor de texto do Windows (Windows.Media.Ocr, sem internet) acha o número do CNPJ e confere os dígitos;
+  os dados públicos (razão social, endereço, CEP…) vêm da BrasilAPI. Cada dado tem **Colar**.
+  **✎ Preencher sozinho** lê a tela do formulário do TikTok, reconhece os campos pelo nome (inglês e
+  português), preenche só os vazios e rola a tela; não toca em Enviar. **Mandar a imagem para a galeria**
+  põe o PNG no emulador para anexar. Fica em `empresas` no `textos.json` (não vai na entrega).
+- **Data de nascimento (TikTok):** a roleta do TikTok não tem texto na tela ("Month/Day/Year picker"). O
+  painel mexe o ano uma linha (o campo de cima passa a mostrar a data das roletas), calcula as linhas de
+  mês, dia e ano, gira tudo seguido e confere no fim; se errar, volta ao jeito lento que confere cada arrasto.
+  Nunca digita a data num campo de telefone/e-mail. A data aparece como "June 14, 1997".
+- **Cadastro pelo e-mail:** no passo E-mail, se o TikTok estiver na tela de telefone, o painel toca em
+  "Use phone or email" e na aba **Email** (só dentro do TikTok).
+- **Proxy:** testado com HTTPS antes de usar (muitos proxies grátis só passam HTTP e deixam o TikTok sem
+  internet). A cada minuto o painel confere o proxy do emulador; se morreu, tira e volta à internet do PC.
 - **Aba E-mails, esconder:** cada conta de e-mail tem "esconder". As escondidas saem da lista e da ficha de
   conta; "N contas escondidas · ver" no fim da lista mostra de novo, e ⋯ → Mostrar contas escondidas traz
   todas de volta.
