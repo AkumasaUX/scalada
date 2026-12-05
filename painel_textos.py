@@ -1852,7 +1852,11 @@ class Adb:
         if campo.get("text") and campo.get("text") != campo.get("hint"):  # já tinha algo: apaga
             self.shell("input", "keycombination", "113", "29")  # Ctrl+A
             self.tecla(67)
-        self.shell("input", "text", self._texto_shell(texto))
+        if getattr(self, "adbkb_ativo", False) and not texto.isascii():  # com acento: pelo ADBKeyBoard
+            b64 = base64.b64encode(texto.encode("utf-8")).decode("ascii")
+            self.shell("am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64)
+        else:
+            self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
         time.sleep(0.6)
 
     def _tocar_botao_login(self):
@@ -1962,60 +1966,281 @@ class Adb:
                 return chave, dados.get(chave, "")
         return None, ""
 
+    @staticmethod
+    def _dados_empresa(lista_dados):
+        """Dados do CNPJ prontos para formulário: cidade e UF separadas, números sem pontuação."""
+        dados = {k: v for k, v in lista_dados}
+        if "Cidade" in dados and " - " in dados["Cidade"]:  # "SAO PAULO - SP": cidade e UF separadas
+            dados["Cidade"], dados["UF"] = dados["Cidade"].rsplit(" - ", 1)
+        for chave in ("CNPJ", "Telefone", "CEP"):  # formulário costuma querer só os números
+            if chave in dados:
+                dados[chave] = re.sub(r"\D", "", dados[chave])
+        return dados
+
+    def _fechar_teclado(self):
+        if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
+            self.tecla(111)  # Esc fecha o teclado (só quando ele está aberto: senão vira Voltar)
+            time.sleep(0.5)
+
+    def _rolar(self, nos, para_baixo=True):
+        alt = max((n["y1"] + n["h"] for n in nos), default=1600)
+        meio = str(max((n["x1"] + n["w"] for n in nos), default=720) // 2)
+        de, ate = (0.7, 0.35) if para_baixo else (0.35, 0.7)
+        self.shell("input", "touchscreen", "swipe", meio, str(int(alt * de)), meio, str(int(alt * ate)), "500")
+        time.sleep(0.8)
+
+    def _preencher_formulario(self, dados, trocar=None):
+        """Preenche os campos da tela (e até 3 roladas abaixo) que ele reconhece. Só mexe nos vazios, menos
+        os de `trocar(chave, texto_atual)` que pedirem troca. Devolve (preenchidos, nao_reconhecidos)."""
+        feitos, nao_sei, vistos = [], [], set()
+        nos = []
+        for volta in range(4):  # a tela e até 3 roladas para baixo
+            novos = 0
+            while True:
+                nos = self.ler_tela()
+                campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+                pendente = None
+                for c in sorted(campos, key=lambda n: (n["y1"], n["x1"])):
+                    nome = self._nome_do_campo(c, nos)
+                    if nome in vistos:
+                        continue
+                    vistos.add(nome)
+                    novos += 1
+                    chave, valor = self._dado_do_campo(nome, dados)
+                    if not chave:
+                        nao_sei.append(c.get("hint") or nome[:30])
+                        continue
+                    atual = c.get("text") if c.get("text") != c.get("hint") else ""
+                    if atual and not (trocar and trocar(chave, atual)):
+                        continue  # já preenchido: não mexe
+                    if valor:
+                        pendente = (c, chave, valor)
+                        break
+                if not pendente:
+                    break
+                c, chave, valor = pendente
+                self._digitar_no_campo(c, valor)  # sem acento, a não ser no modo Digitar (ADBKeyBoard)
+                feitos.append(chave)
+            if not novos and volta:
+                break  # rolou e não apareceu campo novo: chegou no fim
+            self._fechar_teclado()
+            self._rolar(nos)
+        return feitos, nao_sei
+
     def preencher_empresa(self, lista_dados):
         """Preenche os campos do formulário que está na tela com os dados do CNPJ (só os vazios e só os
         que ele reconhece). Desce a tela para achar os de baixo. Não toca em Enviar.
         Manda ("empresa_form", preenchidos, nao_reconhecidos)."""
-        dados = {k: v for k, v in lista_dados}
-        if "Cidade" in dados and " - " in dados["Cidade"]:  # "SAO PAULO - SP": cidade e UF separadas
-            dados["Cidade"], dados["UF"] = dados["Cidade"].rsplit(" - ", 1)
-        if "CNPJ" in dados:
-            dados["CNPJ"] = re.sub(r"\D", "", dados["CNPJ"])  # formulário costuma querer só os números
-        if "Telefone" in dados:
-            dados["Telefone"] = re.sub(r"\D", "", dados["Telefone"])
-        if "CEP" in dados:
-            dados["CEP"] = re.sub(r"\D", "", dados["CEP"])
         try:
-            feitos, nao_sei, vistos = [], [], set()
-            for volta in range(4):  # a tela e até 3 roladas para baixo
-                novos = 0
-                while True:
-                    nos = self.ler_tela()
-                    campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
-                    pendente = None
-                    for c in sorted(campos, key=lambda n: (n["y1"], n["x1"])):
-                        nome = self._nome_do_campo(c, nos)
-                        if nome in vistos:
-                            continue
-                        vistos.add(nome)
-                        novos += 1
-                        chave, valor = self._dado_do_campo(nome, dados)
-                        if not chave:
-                            nao_sei.append(c.get("hint") or nome[:30])
-                            continue
-                        if c.get("text") and c.get("text") != c.get("hint"):
-                            continue  # já preenchido: não mexe
-                        if valor:
-                            pendente = (c, chave, valor)
-                            break
-                    if not pendente:
-                        break
-                    c, chave, valor = pendente
-                    self._digitar_no_campo(c, self._sem_acento(valor))
-                    feitos.append(chave)
-                if not novos and volta:
-                    break  # rolou e não apareceu campo novo: chegou no fim
-                if "mInputShown=true" in self.shell("dumpsys", "input_method", timeout=10):
-                    self.tecla(111)  # fecha o teclado para rolar a tela
-                    time.sleep(0.5)
-                alt = max((n["y1"] + n["h"] for n in nos), default=1600)
-                meio = str(max((n["x1"] + n["w"] for n in nos), default=720) // 2)
-                self.shell("input", "touchscreen", "swipe", meio, str(int(alt * 0.7)), meio,
-                           str(int(alt * 0.35)), "500")
-                time.sleep(0.8)
+            feitos, nao_sei = self._preencher_formulario(self._dados_empresa(lista_dados))
             self.ui.put(("empresa_form", feitos, nao_sei))
         except AdbErro as e:
             self.ui.put(("empresa_form", None, str(e)))
+
+    # --- ligar o Promover ao Gerenciador de Anúncios (aba Empresa → Conectar ao Gerenciador)
+    # Caminho (conta em real/BRL): Promover → Meu → "Ads Manager" → marcar os termos → Vamos começar →
+    # "TikTok For Business deseja acessar sua conta" → Continuar → site ads.tiktok.com: formulário da
+    # empresa (Business Name, Phone…) → Continue → formulário do imposto (CNPJ, estado, endereço, CEP) →
+    # Confirm → "O Promover está integrado com o Gerenciador de Anúncios".
+    # Nos dois formulários ele preenche e PARA: quem confere toca em Continue / Confirm (o TikTok avisa
+    # que o CNPJ não muda depois de enviado). Conta em euro fica de lado por enquanto.
+
+    ESTADOS = {"AC": "Acre", "AL": "Alagoas", "AP": "Amapa", "AM": "Amazonas", "BA": "Bahia", "CE": "Ceara",
+               "DF": "Distrito Federal", "ES": "Espirito Santo", "GO": "Goias", "MA": "Maranhao",
+               "MT": "Mato Grosso", "MS": "Mato Grosso do Sul", "MG": "Minas Gerais", "PA": "Para",
+               "PB": "Paraiba", "PR": "Parana", "PE": "Pernambuco", "PI": "Piaui", "RJ": "Rio de Janeiro",
+               "RN": "Rio Grande do Norte", "RS": "Rio Grande do Sul", "RO": "Rondonia", "RR": "Roraima",
+               "SC": "Santa Catarina", "SP": "Sao Paulo", "SE": "Sergipe", "TO": "Tocantins"}
+    PACOTES_GERENCIADOR = ("com.zhiliaoapp.musically", TIKTOK_STUDIO, "com.android.chrome")
+
+    @classmethod
+    def _rotulo(cls, n):
+        return cls._sem_acento((n.get("text") or n.get("content-desc") or "").strip()).lower()
+
+    def _tocar(self, n):
+        self.shell("input", "touchscreen", "tap", str(n["x"]), str(n["y"]))
+
+    def _achar(self, nos, *textos, inicio=False):
+        """O nó cujo texto é um dos textos (ou começa com um deles, se inicio=True)."""
+        textos = [self._sem_acento(t).lower() for t in textos]
+        for n in nos:
+            r = self._rotulo(n)
+            if r and n.get("enabled") != "false" and (r in textos or inicio and any(r.startswith(t) for t in textos)):
+                return n
+        return None
+
+    def _marcar_termo(self, nos, *inicios):
+        """Marca a caixinha dos termos cujo texto começa com um dos `inicios`. Devolve True se tocou."""
+        texto = self._achar(nos, *inicios, inicio=True)
+        if not texto:
+            return False
+        caixas = [n for n in nos if n.get("checkable") == "true"
+                  and abs(n["y"] - texto["y"]) < max(texto["h"], 80) and n["x"] < texto["x1"] + 40]
+        if caixas:
+            caixa = min(caixas, key=lambda n: abs(n["y"] - texto["y"]))
+            if caixa.get("checked") == "true":
+                return False
+            self._tocar(caixa)
+        else:  # caixinha sem nó próprio: fica à esquerda da 1ª linha do texto
+            self.shell("input", "touchscreen", "tap", str(max(texto["x1"] - 30, 10)), str(texto["y1"] + 22))
+        time.sleep(0.8)
+        return True
+
+    def _escolher_na_lista(self, abrir, opcoes, busca):
+        """Abre uma lista (toca em `abrir`), digita `busca` se aparecer campo de busca e toca na primeira
+        opção que bater com `opcoes`. Rola a lista até 8 vezes. Devolve True se escolheu."""
+        antes = {(n["x"], n["y"], self._rotulo(n)) for n in self.ler_tela()}  # o que já estava na página
+        self._tocar(abrir)
+        time.sleep(1.2)
+        nos = self.ler_tela()
+        busca_campo = next((n for n in nos if "EditText" in n.get("class", "") and n.get("focused") == "true"),
+                           None)
+        if busca_campo and busca:
+            self.shell("input", "text", self._texto_shell(self._sem_acento(busca)))
+            time.sleep(1.0)
+        for _ in range(9):
+            nos = self.ler_tela()
+            alvo = next((n for n in nos if (n["x"], n["y"], self._rotulo(n)) not in antes
+                         and any(re.search(p, self._rotulo(n)) for p in opcoes)), None)
+            if alvo:
+                self._tocar(alvo)
+                time.sleep(1.0)
+                return True
+            self._rolar(nos)
+        return False  # a lista fica aberta para a pessoa escolher
+
+    def conectar_gerenciador(self, lista_dados):
+        """Vai sozinho pelas telas da ligação Promover → Gerenciador de Anúncios e preenche os formulários
+        com os dados do CNPJ. Para antes de Continue/Confirm. Manda ("gerenciador", estado, detalhe)."""
+        dados = self._dados_empresa(lista_dados)
+        razao = dados.get("Razão social", "")
+        sem_acento = self._sem_acento(razao).lower()
+        acento_perdido = razao != self._sem_acento(razao) and not getattr(self, "adbkb_ativo", False)
+        try:
+            tocados = []
+            for _ in range(20):
+                nos = [n for n in self.ler_tela() if n.get("package") in self.PACOTES_GERENCIADOR]
+                if not nos:
+                    return self.ui.put(("gerenciador", "erro", "o TikTok não está aberto no emulador"))
+                todos = " | ".join(self._rotulo(n) for n in nos)
+                if "promover esta integrado com o gerenciador" in todos:
+                    return self.ui.put(("gerenciador", "pronto", ""))
+                web = "ads.tiktok.com" in todos or "tiktok for business" in todos
+                if not web and "€" in todos:
+                    return self.ui.put(("gerenciador", "euro", ""))
+                if web and re.search(r"\| (eur|usd)( |$)", todos) and "| brl" not in todos:
+                    return self.ui.put(("gerenciador", "euro", ""))
+
+                if "tax status" in todos or "postal code" in todos:  # 2º formulário: imposto
+                    feitos, _ = self._preencher_formulario(dados)
+                    estado = self._escolher_estado(dados.get("UF", ""))
+                    return self.ui.put(("gerenciador", "imposto", (feitos, estado)))
+                if "integrate promote" in todos or "business name" in todos:  # 1º formulário: empresa
+                    ddi = self._acertar_ddi()  # antes do número: trocar o país pode limpar o campo
+                    for _ in range(4):  # volta ao topo do formulário
+                        self._rolar(self.ler_tela(), para_baixo=False)
+                    feitos, _ = self._preencher_formulario(
+                        dados, trocar=lambda chave, atual: chave == "Razão social" and razao
+                        and self._sem_acento(atual).strip().lower() != sem_acento)
+                    termos = self._achar_rolando("by clicking here, you agree to tiktok commercial")
+                    if termos:
+                        self._marcar_termo(termos, "by clicking here, you agree to tiktok commercial")
+                    acento = acento_perdido and "Razão social" in feitos
+                    return self.ui.put(("gerenciador", "empresa", (feitos, ddi, acento)))
+
+                passo = None
+                if "deseja acessar sua conta" in todos:
+                    passo = ("continuar", self._achar(nos, "continuar", "continue"))
+                elif self._achar(nos, "vamos comecar"):
+                    self._marcar_termo(nos, "ao clicar aqui, voce concorda")
+                    passo = ("comecar", self._achar(self.ler_tela(), "vamos comecar"))
+                elif self._achar(nos, "configurar") and "ads manager" in todos:
+                    return self.ui.put(("gerenciador", "euro", ""))
+                else:
+                    no_promover = all(self._achar(nos, t) for t in ("criar", "painel", "meu"))
+                    no_studio = any(t in todos for t in ("analises", "monetizacao", "more tools",
+                                                         "obter mais inspiracao"))
+                    for nome, rotulos in (("ads", ("tenha mais vantagens com o ads manager",)),
+                                          ("meu", ("meu",)), ("promover", ("promover",)),
+                                          ("criar", ("criar promocao",)), ("studio", ("tiktok studio",))):
+                        if (nome == "promover" and no_promover) or (nome == "studio" and no_studio):
+                            continue  # é o título da tela em que já está
+                        alvo = self._achar(nos, *rotulos, inicio=nome == "ads")
+                        if nome == "meu" and (not alvo or alvo.get("selected") == "true"
+                                              or "beneficiario e pagador" in todos):
+                            continue  # já está na aba Meu
+                        if alvo:
+                            passo = (nome, alvo)
+                            break
+                    if not passo and no_promover and "beneficiario e pagador" in todos:
+                        return self.ui.put(("gerenciador", "erro", "nesta conta a aba Meu do Promover não "
+                                                "mostra o botão do Ads Manager. Toque no aviso do Gerenciador "
+                                                "de Anúncios e clique aqui de novo"))
+                    if not passo and no_studio:  # o botão Promover fica mais abaixo (More Tools)
+                        self._rolar(nos)
+                        tocados.append("rolar")
+                        if tocados.count("rolar") > 4:
+                            break
+                        continue
+                if not passo or not passo[1]:
+                    time.sleep(1.5)
+                    tocados.append("nada")
+                    if tocados[-3:] == ["nada"] * 3:
+                        break
+                    continue
+                if tocados[-3:].count(passo[0]) == 3:  # tocou 3 vezes no mesmo e não saiu do lugar
+                    break
+                tocados.append(passo[0])
+                self._tocar(passo[1])
+                time.sleep(4 if passo[0] in ("continuar", "comecar") else 2.5)  # o site demora a abrir
+            self.ui.put(("gerenciador", "erro", "não achei a próxima tela. Abra o TikTok em Perfil → ☰ → "
+                                                "TikTok Studio → Promover e tente de novo"))
+        except AdbErro as e:
+            self.ui.put(("gerenciador", "erro", str(e)))
+
+    def _achar_rolando(self, inicio_texto):
+        """Rola para baixo até aparecer um texto que começa com `inicio_texto`. Devolve a tela ou None."""
+        for _ in range(5):
+            nos = self.ler_tela()
+            if self._achar(nos, inicio_texto, inicio=True):
+                return nos
+            self._fechar_teclado()
+            self._rolar(nos)
+        return None
+
+    def _acertar_ddi(self):
+        """O site começa o telefone com AE +971: troca para BR +55. Devolve True se ficou +55."""
+        for para_baixo in (True, False):
+            for _ in range(4):
+                nos = self.ler_tela()
+                ddi = next((n for n in nos if re.fullmatch(r"[a-z]{2} \+\d{1,4}", self._rotulo(n))), None)
+                if ddi:
+                    if self._rotulo(ddi) == "br +55":
+                        return True
+                    return self._escolher_na_lista(ddi, (r"^br \+55$", r"brazil|brasil"), "Brazil")
+                self._rolar(nos, para_baixo)
+        return False
+
+    def _escolher_estado(self, uf):
+        """Escolhe o estado (State/Province) pela UF do CNPJ. Devolve o nome do estado ou ""."""
+        nome = self.ESTADOS.get(uf.strip().upper(), "")
+        if not nome:
+            return ""
+        for _ in range(4):
+            nos = self.ler_tela()
+            rotulo = self._achar(nos, "state/province")
+            if rotulo:
+                caixa = next((n for n in sorted(nos, key=lambda n: n["y1"]) if n["y1"] > rotulo["y1"] + 10
+                              and self._rotulo(n) in ("please select", "selecione", nome.lower())), None)
+                if caixa and self._rotulo(caixa) == nome.lower():
+                    return nome
+                if caixa and self._escolher_na_lista(caixa, (rf"^{nome.lower()}$",), nome):
+                    nos = self.ler_tela()  # confere: a caixa agora mostra o estado?
+                    if any(self._rotulo(n) == nome.lower() and abs(n["y"] - caixa["y"]) < 300 for n in nos):
+                        return nome
+                return ""
+            self._rolar(nos, para_baixo=False)
+        return ""
 
     def preencher(self, tipo, texto, atraso_s, resumo, avancar):
         """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
@@ -3367,6 +3592,8 @@ class Painel:
                     else:
                         self.status("Não achei campo da empresa vazio nesta tela. Abra o formulário de verificação "
                                     "do TikTok e tente de novo.", "erro")
+                elif msg[0] == "gerenciador":
+                    self.receber_gerenciador(msg[1], msg[2])
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
                 elif msg[0] == "login":
@@ -3812,6 +4039,38 @@ class Painel:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", caminho])
         except OSError as e:
             self.status(f"Não consegui abrir: {e}", "erro")
+
+    def receber_gerenciador(self, estado, detalhe):
+        """Resultado de Adb.conectar_gerenciador (aba Empresa → Conectar ao Gerenciador)."""
+        nomes = {"Razão social": "nome da empresa", "Telefone": "telefone", "CNPJ": "CNPJ",
+                 "Endereço": "endereço", "CEP": "CEP"}
+
+        def lista(feitos):
+            return ", ".join(nomes.get(f, f) for f in dict.fromkeys(feitos)) or "nada (já estava preenchido)"
+        if estado == "pronto":
+            aviso, tipo = "Pronto: o Promover está ligado ao Gerenciador de Anúncios.", "ok"
+        elif estado == "euro":
+            aviso, tipo = ("Esta conta do Promover está em euro: por enquanto o painel só liga contas em "
+                           "real (BRL)."), "erro"
+        elif estado == "empresa":
+            feitos, ddi, acento = detalhe
+            aviso = (f"Formulário da empresa: pus {lista(feitos)}"
+                     + ("" if ddi else "; troque o código do telefone para BR +55")
+                     + ("; o nome foi sem acento: ponha os acentos iguais ao comprovante (ou ligue o modo "
+                        "Digitar e clique de novo)" if acento else "")
+                     + ". Escolha o Industry, confira e toque em Continue. Depois clique aqui de novo.")
+            tipo = "ok"
+        elif estado == "imposto":
+            feitos, estado_uf = detalhe
+            aviso = (f"Formulário do CNPJ: pus {lista(feitos)}"
+                     + (f" e o estado {estado_uf}" if estado_uf else "; escolha o estado (State/Province)")
+                     + ". Confira bem (o CNPJ não muda depois) e toque em Confirm.")
+            tipo = "ok"
+        else:
+            aviso, tipo = f"Não consegui ligar ao Gerenciador: {detalhe}.", "erro"
+        self.status(aviso, tipo)
+        if self.pg:
+            self.pg.status(aviso, tipo)
 
     def receber_proxy(self, msg):
         if msg[1] in ("ok", "falhou"):
@@ -6619,6 +6878,8 @@ class PainelGravacoes:
             if dados:
                 p.botao(corpo, "✎ Preencher sozinho", lambda i=i: self.preencher_form_empresa(i),
                         "primario", fonte=p.fonte(-2, "bold"), pady=6).pack(fill="x", pady=(6, 0))
+                p.botao(corpo, "⇄ Conectar ao Gerenciador", lambda i=i: self.conectar_gerenciador(i),
+                        "primario", fonte=p.fonte(-3, "bold"), pady=5).pack(fill="x", pady=(6, 0))
             if e.get("imagem") and os.path.exists(os.path.join(DIR_EMPRESA, e["imagem"])):
                 p.botao(corpo, "Mandar a imagem para a galeria", lambda i=i: self.mandar_cnpj_galeria(i),
                         "primario", fonte=p.fonte(-4, "bold"), pady=4).pack(fill="x", pady=(6, 4))
@@ -6634,8 +6895,10 @@ class PainelGravacoes:
                 v.pack(fill="x")
                 self.descricoes.append(v)
         self.nota_rodape(lista, "Use o comprovante verdadeiro (site da Receita Federal → Comprovante de Inscrição "
-                         "e Situação Cadastral). Os dados vêm do cadastro público do CNPJ. Botão direito numa "
-                         "empresa: ler de novo ou apagar.")
+                         "e Situação Cadastral). Os dados vêm do cadastro público do CNPJ. ⇄ Conectar ao "
+                         "Gerenciador liga o Promover (conta em real) ao Gerenciador de Anúncios: ele preenche "
+                         "e para; você confere e toca em Continue / Confirm. Botão direito numa empresa: ler de "
+                         "novo ou apagar.")
         self.status(self.status_txt, self.status_tipo)
 
     def menu_empresa(self, widget):
@@ -6721,6 +6984,13 @@ class PainelGravacoes:
             return
         self.p.adb.agendar(self.p.adb.preencher_empresa, self.cfg["empresas"][i].get("dados") or [])
         self.status("Preenchendo o formulário com os dados do CNPJ… não mexa no emulador.")
+
+    def conectar_gerenciador(self, i):
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        self.p.adb.agendar(self.p.adb.conectar_gerenciador, self.cfg["empresas"][i].get("dados") or [])
+        self.status("Ligando o Promover ao Gerenciador de Anúncios… não mexa no emulador.")
 
     def mandar_cnpj_galeria(self, i):
         caminho = os.path.join(DIR_EMPRESA, self.cfg["empresas"][i]["imagem"])

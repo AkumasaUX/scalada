@@ -170,6 +170,14 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   **✎ Preencher sozinho** lê a tela do formulário do TikTok, reconhece os campos pelo nome (inglês e
   português), preenche só os vazios e rola a tela; não toca em Enviar. **Mandar a imagem para a galeria**
   põe o PNG no emulador para anexar. Fica em `empresas` no `textos.json` (não vai na entrega).
+- **⇄ Conectar ao Gerenciador (aba Empresa):** liga o Promover ao Gerenciador de Anúncios, só para conta
+  em real (BRL); conta em euro fica de lado. Começa no Promover (ou no TikTok Studio) e segue as telas
+  sozinho: aba **Meu** → *Tenha mais vantagens com o Ads Manager* → marca os termos → **Vamos começar** →
+  *TikTok For Business deseja acessar sua conta* → **Continuar**. No site `ads.tiktok.com` preenche o
+  formulário da empresa (Business Name = razão social, telefone com BR +55, termos comerciais) e o do
+  imposto (CNPJ, estado, endereço, CEP). Nos dois ele **para**: quem confere escolhe o Industry e toca em
+  Continue / Confirm (o CNPJ não muda depois de enviado). Clicar de novo continua de onde parou. O
+  `input text` não digita acento: com o modo Digitar (ADBKeyBoard) ligado, o nome vai com acento.
 - **Data de nascimento (TikTok):** a roleta do TikTok não tem texto na tela ("Month/Day/Year picker"). O
   painel mexe o ano uma linha (o campo de cima passa a mostrar a data das roletas), calcula as linhas de
   mês, dia e ano, gira tudo seguido e confere no fim; se errar, volta ao jeito lento que confere cada arrasto.
