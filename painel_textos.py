@@ -1727,6 +1727,96 @@ class Adb:
                 nos = self.ler_tela()
         return nos
 
+    # --- entrar numa conta guardada (aba Contas → Entrar no TikTok)
+
+    ROTULOS_LOGIN = (  # na ordem de prioridade: o primeiro que aparecer na tela é tocado
+        ("ok", ("ok",)),  # aviso "Your account was logged out"
+        ("aba", ("email / username", "email/username", "e-mail / nome de usuário", "e-mail/nome de usuário")),
+        ("usar", ("use phone / email / username", "usar telefone / e-mail / nome de usuário")),
+        ("outra", ("add another account", "adicionar outra conta")),
+        ("entrar", ("already have an account? log in", "já tem uma conta? entrar", "log in", "entrar")),
+        ("perfil", ("profile", "perfil")),
+    )
+    BOTOES_LOGIN = ("log in", "continue", "next", "entrar", "continuar", "avançar")
+
+    @staticmethod
+    def _texto_shell(texto):
+        """Texto para `input text`, protegido do shell do Android (senhas com símbolos)."""
+        return "'" + texto.replace(" ", "%s").replace("'", "'\\''") + "'"
+
+    def _digitar_no_campo(self, campo, texto):
+        self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+        time.sleep(0.5)
+        if campo.get("text") and campo.get("text") != campo.get("hint"):  # já tinha algo: apaga
+            self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+            self.tecla(67)
+        self.shell("input", "text", self._texto_shell(texto))
+        time.sleep(0.6)
+
+    def _tocar_botao_login(self):
+        for n in self.ler_tela():
+            texto = (n.get("text") or n.get("content-desc") or "").strip().lower()
+            if texto in self.BOTOES_LOGIN and n.get("enabled") != "false" and "Button" in n.get("class", ""):
+                self.shell("input", "touchscreen", "tap", str(n["x"]), str(n["y"]))
+                return texto
+        return ""
+
+    def entrar_conta(self, email, senha):
+        """Abre o TikTok e entra na conta: Add another account → Use phone / email / username →
+        Email / Username → e-mail → Continue → senha → Log in. Manda ("login", ok, detalhe)."""
+        try:
+            foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
+            if self.TIKTOK not in foco:
+                self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
+                time.sleep(6)
+            email_feito = False
+            tocados = []
+            for _ in range(14):
+                nos = self.ler_tela()
+                if not any(n.get("package") == self.TIKTOK for n in nos):
+                    time.sleep(1.5)
+                    continue
+                senha_campo = next((n for n in nos if "EditText" in n.get("class", "")
+                                    and (n.get("password") == "true"
+                                         or re.search(r"password|senha", (n.get("hint") or "").lower()))), None)
+                if senha_campo:
+                    self._digitar_no_campo(senha_campo, senha)
+                    botao = self._tocar_botao_login()
+                    return self.ui.put(("login", True, botao))
+                email_campo = next((n for n in nos if "EditText" in n.get("class", "")
+                                    and re.search(r"email|username|e-mail|usuário",
+                                                  (n.get("hint") or "").lower())), None)
+                if email_campo and not email_feito:
+                    self._digitar_no_campo(email_campo, email)
+                    email_feito = True
+                    self._tocar_botao_login()
+                    time.sleep(3)
+                    continue
+                if email_feito:  # esperando a tela da senha
+                    time.sleep(1.5)
+                    continue
+                alvo = None
+                for nome, rotulos in self.ROTULOS_LOGIN:
+                    alvo = next((n for n in nos if (n.get("text") or n.get("content-desc") or "").strip().lower()
+                                 in rotulos and n.get("selected") != "true" and n.get("enabled") != "false"), None)
+                    if alvo:
+                        break
+                if not alvo:
+                    if any((n.get("text") or "").strip().lower() in ("edit profile", "editar perfil") for n in nos):
+                        return self.ui.put(("login", False, "o TikTok já está com uma conta entrada. "
+                                                            "Saia dela antes (Perfil → ☰ → Sair)"))
+                    time.sleep(1.5)
+                    continue
+                if tocados[-3:].count(nome) == 3:  # tocou 3 vezes no mesmo e não saiu do lugar
+                    break
+                tocados.append(nome)
+                self.shell("input", "touchscreen", "tap", str(alvo["x"]), str(alvo["y"]))
+                time.sleep(2.5)
+            self.ui.put(("login", False, "pus o e-mail, mas o TikTok não pediu a senha. Veja o aviso na tela "
+                                         "do emulador" if email_feito else "não achei a tela de login do TikTok"))
+        except AdbErro as e:
+            self.ui.put(("login", False, str(e)))
+
     def preencher(self, tipo, texto, atraso_s, resumo, avancar):
         """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
         self.parar.clear()
@@ -3019,6 +3109,13 @@ class Painel:
                     self.pg.resposta_conexao(*msg[1:])
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
+                elif msg[0] == "login":
+                    _, ok, detalhe = msg
+                    if ok:
+                        self.status("E-mail e senha postos" + (f" e toquei em {detalhe.capitalize()}." if detalhe
+                                                               else ". Toque em Log in."), "ok")
+                    else:
+                        self.status(f"Não consegui entrar: {detalhe}.", "erro")
                 elif msg[0] == "data":
                     _, ok, detalhe = msg
                     if ok:
@@ -5301,6 +5398,8 @@ class PainelGravacoes:
     def menu_login(self, e, i):
         c = self.cfg["contas"][i]
         m = self.p.novo_menu()
+        m.add_command(label="Entrar no TikTok com esta conta", command=lambda: self.entrar_conta(c))
+        m.add_separator()
         m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
         m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
         m.add_separator()
@@ -5310,6 +5409,13 @@ class PainelGravacoes:
         m.add_command(label="Editar…", command=lambda: self.editar_conta(i))
         m.add_command(label="Apagar", command=lambda: self.apagar_conta(i))
         m.tk_popup(e.x_root, e.y_root)
+
+    def entrar_conta(self, c):
+        if not (c.get("email") and c.get("senha")):
+            self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
+            return
+        self.p.adb.agendar(self.p.adb.entrar_conta, c["email"], c["senha"])
+        self.status(f"Entrando no TikTok com {c['email']}… não mexa no emulador.")
 
     def cartao_login(self, pai, i, c):
         p, t = self.p, self.p.t
@@ -5348,6 +5454,9 @@ class PainelGravacoes:
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         p.botao(botoes, "Colar senha", lambda: self.colar(c["senha"], "senha"), "primario",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
+        p.botao(botoes, "▶ Entrar no TikTok", lambda: self.entrar_conta(c), "primario",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=0, columnspan=2, sticky="ew",
+                                                                 pady=(4, 0))
         for wdg in (corpo, topo, onde, quando, email, linha, senha):
             wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
 
