@@ -2121,6 +2121,11 @@ class Adb:
             for _ in range(20):
                 nos = [n for n in self.ler_tela() if n.get("package") in self.PACOTES_GERENCIADOR]
                 if not nos:
+                    foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
+                    if TIKTOK_STUDIO in foco:  # a tela inicial do Studio anima sem parar e não deixa ler
+                        return self.ui.put(("gerenciador", "erro", "não consigo ler a tela inicial do TikTok "
+                                            "Studio. Abra o Promover pelo app TikTok (Perfil → ☰ → TikTok "
+                                            "Studio → Promover) e clique de novo"))
                     return self.ui.put(("gerenciador", "erro", "o TikTok não está aberto no emulador"))
                 todos = " | ".join(self._rotulo(n) for n in nos)
                 if "promover esta integrado com o gerenciador" in todos:
