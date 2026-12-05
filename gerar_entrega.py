@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Monta o pacote para o cliente: entrega\\PainelAcessivel.zip.
+
+Uso:  python gerar_entrega.py
+Antes: gere o dist\\IniciarTudo.exe (ver CONTEXTO_CLIENTE.md).
+
+O pacote leva o painel, as gravações, as fotos, a lista de proxies e o instalador do emulador.
+NÃO leva o emulador (licença do Android SDK) nem dados pessoais: do textos.json só passam as
+preferências da lista PREFERENCIAS (contas, senhas, token de e-mail, proxies e caminhos deste PC ficam).
+"""
+
+import json
+import os
+import shutil
+import sys
+import zipfile
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.argv_original = list(sys.argv)
+sys.argv =[os.path.join(AQUI, "painel_textos.py")]  # o painel calcula as pastas a partir daqui
+import painel_textos as painel  # noqa: E402
+
+DIST = os.path.join(AQUI, "dist")
+SAIDA = os.path.join(AQUI, "entrega")
+NOME = "PainelAcessivel"
+AVD_CLIENTE = "Celular_Painel"  # o mesmo nome que o instalador cria
+
+# Só estas chaves do textos.json vão para o cliente (o resto volta ao padrão do painel).
+PREFERENCIAS = (
+    "app_ao_ligar", "ram_emulador_mb", "gpu_emulador", "nucleos_emulador", "emulador_leve",
+    "atalhos_acoes", "acoes_sugeridas", "achar_campos", "avancar_sozinho", "perfil_automatico",
+    "fonte", "tema", "modo", "atalhos_globais", "acoplar", "lado", "atraso_colar_ms", "espera_passos_ms",
+    "atraso_toque_ms", "painel_gravacoes", "aba_direita", "curtir_auto_s", "emails_so_livres",
+    "studio_prioridade", "senhas_listas", "bios",
+)
+
+BAT_INSTALAR = r"""@echo off
+title Instalar o emulador
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0programa\Instalar_Emulador.ps1"
+"""
+
+BAT_ABRIR = r"""@echo off
+start "" /D "%~dp0programa" "%~dp0programa\IniciarTudo.exe"
+"""
+
+LEIA_ME = """PAINEL ACESSÍVEL - COMO USAR
+============================
+
+SÓ NA PRIMEIRA VEZ
+1. Clique duas vezes em "1 - Instalar o emulador.bat".
+   Ele baixa o emulador de Android do Google (cerca de 2,5 GB) e cria o celular virtual.
+   Demora. Pode deixar rodando. Precisa de internet.
+2. Se ele pedir, clique em SIM e depois reinicie o computador.
+
+TIKTOK
+- Os instaladores do TikTok e do TikTok Studio já vêm na pasta programa\\apps.
+- Com o celular ligado, use no painel o botão "♻ Limpar / reinstalar TikTok" e escolha
+  "Desinstalar e reinstalar: os dois". O painel instala sozinho.
+
+TODO DIA
+- Clique duas vezes em "2 - Abrir o painel.bat".
+  O painel abre e liga o celular sozinho. Na primeira vez o celular demora uns minutos.
+
+SE O WINDOWS AVISAR "O Windows protegeu o computador"
+- Clique em "Mais informações" e depois em "Executar assim mesmo".
+
+TECLAS
+- F1, F2, F3...: cada mensagem pronta tem a sua (aparece no canto da mensagem).
+- F7: curtir automático liga/desliga.  F8: bio.  F9: senha.  F10: código do e-mail.
+- F11: próximo passo para criar conta.
+
+DÚVIDAS
+- Os avisos aparecem embaixo do painel, em uma frase.
+- Se algo der errado, mande o arquivo programa\\erros.log para quem instalou.
+"""
+
+
+def textos_limpos():
+    with open(os.path.join(DIST, "textos.json"), encoding="utf-8-sig") as f:
+        bruto = json.load(f)
+    origem = bruto.get("config", {})
+    config = {k: origem[k] for k in PREFERENCIAS if k in origem}
+    config["avd"] = AVD_CLIENTE
+    textos = painel.dar_teclas_padrao([dict(t) for t in painel.TEXTOS_EXEMPLO])
+    return {"config": config, "textos": textos}
+
+
+def copiar_pasta(origem, destino, extensoes=None):
+    if not os.path.isdir(origem):
+        return 0
+    n = 0
+    for raiz, _, arquivos in os.walk(origem):
+        for a in arquivos:
+            if extensoes and not a.lower().endswith(extensoes):
+                continue
+            rel = os.path.relpath(os.path.join(raiz, a), origem)
+            alvo = os.path.join(destino, rel)
+            os.makedirs(os.path.dirname(alvo), exist_ok=True)
+            shutil.copy2(os.path.join(raiz, a), alvo)
+            n += 1
+    return n
+
+
+def main():
+    # python gerar_entrega.py [caminho\IniciarTudo.exe]  (padrão: dist\IniciarTudo.exe)
+    exe = sys.argv_original[1] if len(sys.argv_original) > 1 else os.path.join(DIST, "IniciarTudo.exe")
+    if not os.path.isfile(exe):
+        sys.exit("Falta o dist\\IniciarTudo.exe. Gere com o PyInstaller antes.")
+    pasta = os.path.join(SAIDA, NOME)
+    shutil.rmtree(pasta, ignore_errors=True)
+    prog = os.path.join(pasta, "programa")
+    os.makedirs(prog)
+
+    shutil.copy2(exe, prog)
+    shutil.copy2(os.path.join(AQUI, "instalador", "Instalar_Emulador.ps1"), prog)  # com BOM: acentos no PS 5
+    shutil.copy2(os.path.join(AQUI, painel.ARQ_PROXIES), prog)
+    with open(os.path.join(prog, "textos.json"), "w", encoding="utf-8") as f:
+        json.dump(textos_limpos(), f, ensure_ascii=False, indent=2)
+    # Instaladores do TikTok e do TikTok Studio (os mesmos que o botão ♻ usa): vão para programa\apps,
+    # a primeira pasta onde o painel procura.
+    apps = []
+    for pacote in painel.APPS_RESET:
+        arq = painel.achar_instalador(pacote)
+        if arq:
+            os.makedirs(os.path.join(prog, "apps"), exist_ok=True)
+            shutil.copy2(arq, os.path.join(prog, "apps"))
+            apps.append(os.path.basename(arq))
+        else:
+            print(f"AVISO: sem instalador de {painel.nome_app(pacote)} (ponha em apps\\ ou Downloads).")
+    n_grav = copiar_pasta(os.path.join(DIST, "gravacoes"), os.path.join(prog, "gravacoes"), (".json",))
+    n_fotos = copiar_pasta(os.path.join(DIST, "fotos"), os.path.join(prog, "fotos"), (".jpg", ".jpeg", ".png"))
+    for nome, conteudo in (("1 - Instalar o emulador.bat", BAT_INSTALAR), ("2 - Abrir o painel.bat", BAT_ABRIR)):
+        with open(os.path.join(pasta, nome), "w", encoding="ascii", newline="\r\n") as f:
+            f.write(conteudo)
+    with open(os.path.join(pasta, "LEIA-ME.txt"), "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(LEIA_ME)
+
+    zip_caminho = os.path.join(SAIDA, NOME + ".zip")
+    if os.path.exists(zip_caminho):
+        os.remove(zip_caminho)
+    with zipfile.ZipFile(zip_caminho, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for raiz, _, arquivos in os.walk(pasta):
+            for a in arquivos:
+                cheio = os.path.join(raiz, a)
+                # APK/XAPK já são zip: comprimir de novo só gasta tempo
+                modo = zipfile.ZIP_STORED if a.lower().endswith(painel.EXT_INSTALADOR) else zipfile.ZIP_DEFLATED
+                z.write(cheio, os.path.relpath(cheio, SAIDA), compress_type=modo)
+    print(f"Pronto: {zip_caminho} ({os.path.getsize(zip_caminho) / 1e6:.1f} MB) · "
+          f"{n_grav} gravações, {n_fotos} fotos, apps: {', '.join(apps) or 'nenhum'}")
+
+
+if __name__ == "__main__":
+    main()

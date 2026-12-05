@@ -1,0 +1,17 @@
+# Gerados (grandes demais para o GitHub)
+entrega/
+dist/
+build/
+
+# Python
+__pycache__/
+*.pyc
+.venv*/
+
+# Dados do cliente: senhas, contas e token dos e-mails
+textos.json
+textos.json.*
+fotos/
+gravacoes/
+proxies_lista.txt
+*.log

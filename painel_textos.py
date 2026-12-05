@@ -1,0 +1,6727 @@
+#!/usr/bin/env python3
+"""Painel de textos prontos para emulador Android (acessibilidade, uso com uma mão).
+
+Um clique (ou a tecla de atalho da mensagem) envia o texto para a caixa de texto em foco no emulador.
+No Windows o painel pode ficar acoplado na lateral da janela do emulador.
+
+Modos de envio:
+  COLAR   - copia para a área de transferência do PC e manda KEYCODE_PASTE via adb.
+  DIGITAR - digita direto pelo teclado ADBKeyBoard (para jogos que bloqueiam colar).
+
+Sem dependências além do Python (com Tkinter) e do adb.
+"""
+
+import base64
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox
+
+# ---------------------------------------------------------------- configuração
+
+PASTA = os.path.dirname(os.path.abspath(sys.argv[0]))
+ARQUIVO = os.path.join(PASTA, "textos.json")
+DIR_GRAV = os.path.join(PASTA, "gravacoes")  # uma subpasta por pasta de gravações
+PASTA_PADRAO = "Geral"
+
+KEYCODE_ENTER = 66
+KEYCODE_PASTE = 279
+IME_ADBKB = "com.android.adbkeyboard/.AdbIME"
+MAX_ATALHOS = 11  # teclas automáticas F1..F11 (o Windows reserva F12)
+ESPERA_MIN_MS, ESPERA_MAX_MS = 300, 6000  # limites da espera entre passos gravados
+ESPERAS = [(300, "0,3 s (tempo da gravação)"), (500, "0,5 s"), (1000, "1 s"), (1500, "1,5 s"),
+           (2000, "2 s"), (3000, "3 s"), (5000, "5 s")]
+# Botões do emulador que entram na gravação (nome no getevent -> KEYCODE do Android).
+TECLAS_GRAVAVEIS = {"KEY_BACK": 4, "KEY_HOMEPAGE": 3, "KEY_APPSELECT": 187}
+WINDOWS = sys.platform == "win32"
+
+VK_F1 = 0x70
+MOD_ALT, MOD_CONTROL, MOD_SHIFT = 1, 2, 4
+TECLAS_MODIFICADORAS = {
+    "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Meta_L", "Meta_R",
+    "Win_L", "Win_R", "Super_L", "Super_R", "Caps_Lock", "Num_Lock", "ISO_Level3_Shift", "App",
+}
+# Teclas que podem ser atalho sem Ctrl/Alt porque não atrapalham a digitação.
+TECLAS_SOZINHAS = {"Insert", "Home", "End", "Prior", "Next", "Pause", "Scroll_Lock"}
+
+
+def atalho_f(n):
+    return {"nome": f"F{n}", "vk": VK_F1 + n - 1, "mod": 0, "keysym": f"F{n}"}
+
+
+def nome_tecla(vk, keysym):
+    if WINDOWS:  # no Windows o Tk entrega o código virtual da tecla (VK) em event.keycode
+        if 0x70 <= vk <= 0x87:
+            return f"F{vk - 0x6F}"
+        if 0x60 <= vk <= 0x69:
+            return f"Num {vk - 0x60}"
+        extras = {0x6A: "Num *", 0x6B: "Num +", 0x6D: "Num -", 0x6E: "Num .", 0x6F: "Num /"}
+        if vk in extras:
+            return extras[vk]
+        if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+            return chr(vk)
+    if keysym.startswith("KP_"):
+        return "Num " + keysym[3:]
+    nomes = {"Prior": "PgUp", "Next": "PgDn", "Scroll_Lock": "Scroll Lock", "space": "Espaço",
+             "Return": "Enter", "BackSpace": "Backspace"}
+    if keysym in nomes:
+        return nomes[keysym]
+    return keysym.upper() if len(keysym) == 1 else keysym
+
+
+def tecla_sozinha_ok(vk, keysym):
+    if WINDOWS and (0x70 <= vk <= 0x87 or 0x60 <= vk <= 0x6F):
+        return True
+    return ((keysym.startswith("F") and keysym[1:].isdigit()) or keysym.startswith("KP_")
+            or keysym in TECLAS_SOZINHAS)
+
+
+def atalho_do_evento(e):
+    """Converte um evento de tecla do Tk em atalho. Retorna (atalho, erro)."""
+    ks = e.keysym
+    if ks in TECLAS_MODIFICADORAS:
+        return None, None  # ainda esperando a tecla de verdade
+    mod = 0
+    if e.state & 0x4:
+        mod |= MOD_CONTROL
+    if e.state & (0x20000 if WINDOWS else 0x8):
+        mod |= MOD_ALT
+    if e.state & 0x1:
+        mod |= MOD_SHIFT
+    vk = e.keycode if WINDOWS else 0
+    base = nome_tecla(vk, ks)
+    if not mod & (MOD_CONTROL | MOD_ALT) and not tecla_sozinha_ok(vk, ks):
+        return None, (f"{base} sozinha atrapalharia a digitação no jogo. Use junto com Ctrl ou Alt, "
+                      "ou escolha F1–F11, o teclado numérico, Insert, Home, End, PgUp ou PgDn.")
+    if WINDOWS and mod == 0 and vk == 0x7B:
+        return None, "F12 é reservada pelo Windows. Escolha outra."
+    partes = [n for bit, n in ((MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift")) if mod & bit]
+    return {"nome": "+".join(partes + [base]), "vk": vk, "mod": mod, "keysym": ks}, None
+
+
+def atalho_valido(a):
+    return isinstance(a, dict) and all(k in a for k in ("nome", "vk", "mod", "keysym"))
+
+
+# Ações com tecla de atalho própria (além das mensagens e gravações).
+ACOES = (("assistente", "Próximo passo do assistente de conta"),
+         ("codigo", "Colar o último código de e-mail"),
+         ("senha", "Colar a senha da última conta"),
+         ("email", "Colar o e-mail da última conta"),
+         ("bio", "Sortear e colar uma bio"),
+         ("curtir", "Curtir automático no TikTok (liga/desliga)"))
+NOMES_ACOES = dict(ACOES)
+# Tecla sugerida para cada ação (F11, F10...), dada uma vez só e só se estiver livre.
+ACOES_PADRAO = {"assistente": 11, "codigo": 10, "senha": 9, "bio": 8, "curtir": 7}
+
+CONFIG_PADRAO = {
+    "serial": "",               # vazio = escolhe o emulador sozinho
+    "adb": "",                  # vazio = procura no PATH e no Android SDK
+    "emulador": "",             # caminho do emulator.exe; vazio = procura no Android SDK
+    "avd": "",                  # aparelho virtual que o botão Ligar emulador abre (vazio = o primeiro)
+    "app_ao_ligar": "com.ss.android.tt.creator",  # app aberto quando o emulador liga (padrão: TikTok Studio)
+    "ram_emulador_mb": 4096,   # RAM do emulador ao ligar pelo painel (0 = a do config.ini do aparelho)
+    "gpu_emulador": "swiftshader_indirect",  # GPU do emulador ao ligar pelo painel ("" = a do config.ini)
+    "emulador_leve": True,      # antes de ligar, deixa o aparelho leve (CONFIG_LEVE) e, uma vez, o Android
+    "leve_android": [],         # aparelhos em que as animações e os apps pesados já foram desligados
+    "nucleos_emulador": 2,     # núcleos de CPU do emulador ao ligar pelo painel (0 = os do config.ini)
+    "senhas_listas": None,      # {"nomes": [...], "datas": [...], "animais": [...]}; None = SENHA_LISTAS_PADRAO
+    "senhas": [],               # senhas já geradas, a mais nova primeiro: [{"senha": ..., "quando": ...}]
+    "contas": [],               # contas criadas: [{"email", "senha", "onde", "quando"}], a mais nova primeiro
+    "emails_ocultos": [],       # contas de e-mail escondidas na aba E-mails
+    "emails_so_livres": True,   # aba E-mails mostra só os e-mails que ainda não viraram conta
+    "bios": None,               # frases para a bio; None = BIOS_PADRAO
+    "fotos_usadas": {},         # nome do arquivo em fotos/ -> quando foi mandado ao emulador
+    "atalhos_acoes": None,      # {ação: atalho} das ACOES; None = ainda não escolhidas (usa as padrão)
+    "achar_campos": True,       # assistente e teclas das ações procuram o campo certo na tela antes de colar
+    "avancar_sozinho": True,    # assistente toca em Continue/Next depois de colar
+    "perfil_automatico": True,  # assistente vai sozinho em Editar perfil para pôr a bio e a foto (TikTok)
+    "fonte": 16,
+    "tema": "claro",            # "claro", "escuro" ou "alto contraste"
+    "modo": "colar",            # "colar" ou "digitar"
+    "atalhos_globais": True,    # F1-F11 funcionam mesmo com o emulador em foco (Windows)
+    "acoplar": True,            # gruda o painel na lateral do emulador (Windows)
+    "lado": "direita",          # "direita" ou "esquerda" do emulador
+    "atraso_colar_ms": 400,     # tempo para o emulador sincronizar a área de transferência
+    "gravacao_ativa": None,     # [pasta, nome] da gravação feita antes de cada mensagem
+    "espera_passos_ms": 1000,   # espera mínima entre um passo e outro no replay
+    "painel_gravacoes": True,   # mostra a janela de gravações do outro lado do emulador
+    "geometria_gravacoes": "",
+    "pastas_fechadas": [],
+    "aba_direita": "gravacoes",  # "gravacoes" ou "emails"
+    "email_api": "",            # endereço da API do painel de e-mails (Caixa de Recebimento)
+    "email_token": "",          # token de acesso da API (fica salvo só neste PC)
+    "atraso_toque_ms": 500,     # tempo para a caixa abrir depois do último passo
+    "curtir_auto_s": 30,        # curtir automático (F7): segundos entre uma curtida e outra
+    "proxies": [],              # proxies HTTP que funcionaram (botão Trocar proxy), "ip:porta"
+    "proxy_atual": "",          # proxy posto no emulador pelo painel ("" = nenhum)
+    "geometria": "",
+    "ime_anterior": "",
+}
+
+# Nome para mostrar no menu dos apps mais comuns (os outros aparecem pelo nome do pacote).
+TIKTOK_STUDIO = "com.ss.android.tt.creator"
+NOMES_APPS = {TIKTOK_STUDIO: "TikTok Studio", "com.zhiliaoapp.musically": "TikTok", "com.ss.android.ugc.trill": "TikTok (Ásia)",
+              "com.instagram.android": "Instagram", "com.whatsapp": "WhatsApp", "com.discord": "Discord"}
+
+
+# Limpar / reinstalar o TikTok e o TikTok Studio (botão ♻ do painel).
+PASTA_APPS = os.path.join(PASTA, "apps")  # instaladores (.apk / .xapk) ao lado do painel
+APPS_RESET = (TIKTOK_STUDIO, "com.zhiliaoapp.musically")
+EXT_INSTALADOR = (".apk", ".xapk", ".apks", ".apkm")
+DENSIDADES = ((120, "ldpi"), (160, "mdpi"), (213, "tvdpi"), (240, "hdpi"), (320, "xhdpi"), (480, "xxhdpi"),
+              (640, "xxxhdpi"))
+
+
+def achar_instalador(pacote):
+    """O instalador mais novo do app: primeiro na pasta apps (ao lado do painel), depois em Downloads.
+    Pelo nome do arquivo: com "studio" ou "creator" é o TikTok Studio; com "tiktok" é o TikTok."""
+    studio = pacote == TIKTOK_STUDIO
+    for pasta in (PASTA_APPS, os.path.join(os.path.expanduser("~"), "Downloads")):
+        try:
+            nomes = os.listdir(pasta)
+        except OSError:
+            continue
+        achados = []
+        for n in nomes:
+            low = n.lower()
+            if not low.endswith(EXT_INSTALADOR):
+                continue
+            e_studio = "studio" in low or "creator" in low
+            if "lite" in low:  # TikTok Lite é outro app (com.zhiliaoapp.musically.go)
+                continue
+            if e_studio != studio or not (e_studio or "tiktok" in low or "musically" in low):
+                continue
+            c = os.path.join(pasta, n)
+            try:
+                achados.append((os.path.getmtime(c), c))
+            except OSError:
+                pass
+        if achados:
+            return max(achados)[1]
+    return None
+
+
+def escolher_partes(nomes, abis, densidade, idiomas):
+    """Dos APKs de um .xapk/.apks, os que servem para este aparelho: o principal, os módulos e as
+    partes "config" do processador, da densidade de tela e dos idiomas."""
+    apks = [n for n in nomes if n.lower().endswith(".apk") and "/" not in n.strip("/")]
+    partes = {}  # nome -> (módulo, qualificador) das partes config
+    for n in apks:
+        m = re.match(r"^(.*?)(?:\.|^|split_)?config\.([^.]+)\.apk$", n, re.I)
+        if m:
+            partes[n] = (re.sub(r"(^split_|\.$)", "", m.group(1)), m.group(2).lower())
+    modulos = {n[:-4] for n in apks if n not in partes}
+    quals = {q for _, q in partes.values()}
+    abi = next((a for a in abis if a in quals), None)
+    querer = {q for q in (abi, densidade, *idiomas) if q}
+    escolhidos = [n for n in apks if n not in partes]
+    for n, (mod, q) in partes.items():
+        base = mod == "" or mod.lower() == "base" or mod not in modulos and not mod.startswith("df_")
+        if q in querer and (base or mod in modulos):
+            escolhidos.append(n)
+    return escolhidos
+
+
+def nome_app(pacote):
+    return NOMES_APPS.get(pacote, pacote)
+
+
+# ---------------------------------------------------------------- gerador de senhas
+
+SENHA_PARTES = (("nomes", "Nomes"), ("datas", "Datas"), ("animais", "Bichos"))
+SENHA_LISTAS_PADRAO = {
+    "nomes": ["joao", "jona", "juca", "carlos", "marcos", "eurico", "melo", "julia", "patty"],
+    "datas": ["1999", "2003", "2402", "1002", "1998", "1984", "1954", "1942"],
+    "animais": ["pet", "gato", "peixe", "galinha", "cao"],
+}
+MAX_SENHAS = 30  # quantas senhas geradas ficam guardadas
+
+
+def listas_senha(cfg):
+    """As três listas do gerador (as do textos.json, ou as padrão se faltar alguma)."""
+    salvas = cfg.get("senhas_listas")
+    listas = {}
+    for chave, _ in SENHA_PARTES:
+        itens = salvas.get(chave) if isinstance(salvas, dict) else None
+        itens = [str(x).strip() for x in itens if str(x).strip()] if isinstance(itens, list) else []
+        listas[chave] = itens or list(SENHA_LISTAS_PADRAO[chave])
+    return listas
+
+
+def gerar_senha(listas, evitar=()):
+    """Nome + data + bicho, cada um com a inicial maiúscula (ex.: Julia2003Gato).
+    Tenta não repetir as senhas de `evitar`."""
+    senha = ""
+    for _ in range(50):
+        senha = "".join(secrets.choice(listas[chave]).capitalize() for chave, _ in SENHA_PARTES)
+        if senha not in evitar:
+            return senha
+    if total_combinacoes(listas) <= 200_000:  # quase todas usadas: procura uma das que sobraram
+        import itertools
+        livres = [s for s in ("".join(x.capitalize() for x in c)
+                              for c in itertools.product(*(listas[k] for k, _ in SENHA_PARTES)))
+                  if s not in evitar]
+        if livres:
+            return secrets.choice(livres)
+    return senha  # todas já usadas: repete
+
+
+def total_combinacoes(listas):
+    total = 1
+    for chave, _ in SENHA_PARTES:
+        total *= len(listas[chave])
+    return total
+
+
+# ---------------------------------------------------------------- perfil (bio e fotos)
+
+BIO_MAX = 80  # limite de letras da bio do TikTok
+BIOS_PADRAO = [
+    "Vivendo um dia de cada vez",
+    "Menos drama, mais risadas",
+    "Aqui é só alegria",
+    "Sonhando alto e trabalhando duro",
+    "Café, jogo e boa música",
+    "Quem tem fé vai longe",
+    "Do meu jeito, no meu tempo",
+    "Gratidão por tudo",
+    "Simples assim",
+    "Rindo até das minhas próprias piadas",
+    "Fazendo da vida um bom vídeo",
+    "Foco, força e fé",
+    "Nem todo dia é bom, mas tem algo bom em todo dia",
+    "Só vibes boas por aqui",
+    "Colecionando momentos, não coisas",
+    "Gamer nas horas vagas e nas não vagas também",
+    "Se não for pra ser feliz, nem vou",
+    "Sorriso no rosto e fone no ouvido",
+    "Um pouco de tudo, muito de mim",
+    "A vida é curta demais para conteúdo chato",
+    "Sigo leve",
+    "Aprendendo todo dia",
+    "Mais um dia, mais uma conquista",
+    "Pensando em comida desde sempre",
+    "Treino, trabalho e diversão",
+    "Família em primeiro lugar",
+    "Bom humor é meu superpoder",
+    "Devagar também se chega",
+    "Feito com café e teimosia",
+    "Aqui tem vídeo de tudo um pouco",
+    "Sem filtro e sem roteiro",
+    "Pausa para ser feliz",
+    "Acredite no seu corre",
+    "Sempre no modo jogo",
+    "Amo meus pets mais que gente",
+    "Contando histórias em 15 segundos",
+    "Nunca é tarde para começar",
+    "Respira e vai",
+    "Tudo no seu tempo",
+    "O melhor ainda está por vir",
+    # jogos
+    "Mais uma partida e eu paro, prometo",
+    "Lag não me define",
+    "Upando de nível na vida e no jogo",
+    "Respawn todo dia às 8h",
+    "Main suporte, coração de tanque",
+    "GG é o meu sobrenome",
+    "Controle na mão e pipoca do lado",
+    "Farmando boas vibes",
+    # bichos
+    "Meu gato manda aqui, eu só moro",
+    "Pai e mãe de pet com muito orgulho",
+    "Patinhas e risadas",
+    "Quem tem pet tem amor de sobra",
+    "Cachorro no colo, série na tela",
+    # humor
+    "Especialista em cochilos de 5 minutos que viram 2 horas",
+    "Fluente em ironia",
+    "Meu talento é achar comida na geladeira vazia",
+    "Atrasado, mas sempre com estilo",
+    "Na dúvida, eu como",
+    "Segunda-feira deveria ser opcional",
+    "Profissional em começar dieta amanhã",
+    # motivação
+    "Pequenos passos também levam longe",
+    "Hoje melhor que ontem",
+    "Disciplina vence a preguiça, às vezes",
+    "Coragem de ser quem eu sou",
+    "Fé no processo",
+    "O que é meu vai chegar",
+    "Cada dia é uma nova chance",
+    # música, comida, viagem
+    "Trilha sonora no volume máximo",
+    "Vivo de música e café",
+    "Pão de queijo é amor",
+    "Açaí resolve tudo",
+    "Mochila nas costas e mapa na mão",
+    "Colecionando pores do sol",
+    "Praia, sol e paz",
+    "Domingo é dia de churrasco",
+    # curtas
+    "Leve e solto",
+    "Só sorrisos",
+    "Modo avião ligado",
+    "Paz, amor e wifi",
+    "Sem pressa",
+]
+DIR_FOTOS = os.path.join(PASTA, "fotos")  # banco de fotos de perfil
+EXT_FOTOS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+PASTA_FOTOS_ANDROID = "/sdcard/Pictures/Perfil"  # onde a foto escolhida aparece na galeria do emulador
+MINIATURA = 76
+
+try:  # miniaturas de JPG/WEBP precisam do Pillow; sem ele só PNG/GIF aparecem como imagem
+    from PIL import Image, ImageOps, ImageTk
+except ImportError:
+    Image = None
+
+
+def bios_de(cfg):
+    bios = cfg.get("bios")
+    if isinstance(bios, list):
+        return [str(b) for b in bios if str(b).strip()]
+    return list(BIOS_PADRAO)
+
+
+def listar_fotos():
+    try:
+        nomes = [n for n in os.listdir(DIR_FOTOS) if n.lower().endswith(EXT_FOTOS)
+                 and os.path.isfile(os.path.join(DIR_FOTOS, n))]
+    except FileNotFoundError:
+        return []
+    return sorted(nomes, key=lambda n: -os.path.getmtime(os.path.join(DIR_FOTOS, n)))  # as mais novas antes
+
+
+def miniatura(caminho, lado=MINIATURA):
+    """PhotoImage quadrada da foto, ou None se não der para mostrar."""
+    try:
+        if Image is not None:
+            with Image.open(caminho) as img:
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                return ImageTk.PhotoImage(ImageOps.fit(img, (lado, lado)))
+        if caminho.lower().endswith((".png", ".gif")):
+            img = tk.PhotoImage(file=caminho)
+            fator = max(1, -(-max(img.width(), img.height()) // lado))
+            return img.subsample(fator, fator)
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- gerador de fotos de perfil (desenhos originais)
+
+ESTILOS_FOTO = {"por_do_sol": "Pôr do sol", "noite": "Noite estrelada", "mar": "Mar", "montanhas": "Montanhas",
+                "abstrato": "Abstrato", "gato": "Gatinho", "patinha": "Patinha", "flor": "Flor",
+                "geometrico": "Geométrico", "bolhas": "Luzes"}
+
+
+def _cor(rnd, h=None, s=(0.35, 0.8), v=(0.6, 1.0)):
+    import colorsys
+    h = rnd.random() if h is None else h % 1.0
+    r, g, b = colorsys.hsv_to_rgb(h, rnd.uniform(*s), rnd.uniform(*v))
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def _mistura(c1, c2, t):
+    return tuple(int(a + (b - a) * t) for a, b in zip(c1, c2))
+
+
+def _gradiente(img, cores, y0=0, y1=None):
+    """Faixas de cor de cima para baixo (de y0 a y1), passando por todas as cores."""
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(img)
+    y1 = img.height if y1 is None else y1
+    n = len(cores) - 1
+    for y in range(y0, y1):
+        t = (y - y0) / max(1, y1 - y0 - 1) * n
+        i = min(int(t), n - 1)
+        d.line([(0, y), (img.width, y)], fill=_mistura(cores[i], cores[i + 1], t - i))
+
+
+def _serra(rnd, L, base, altura, picos):
+    """Contorno de montanhas: lista de pontos de um lado ao outro, fechada embaixo."""
+    pts = [(0, L)]
+    xs = sorted(rnd.uniform(0, L) for _ in range(picos)) + [L]
+    x_ant, y = 0, base - rnd.uniform(0, altura) * 0.5
+    pts.append((0, y))
+    for x in xs:
+        meio = (x_ant + x) / 2
+        pts.append((meio, base - rnd.uniform(0.35, 1) * altura))
+        pts.append((x, base - rnd.uniform(0, 0.4) * altura))
+        x_ant = x
+    pts.append((L, L))
+    return pts
+
+
+def gerar_foto(caminho, estilo=None, semente=None, lado=720):
+    """Desenha uma foto de perfil original (paisagem, bichinho ou arte) e salva em `caminho`.
+    Cada semente dá um desenho diferente. Precisa do Pillow."""
+    import math
+    import random
+    from PIL import ImageDraw, ImageFilter
+    rnd = random.Random(semente if semente is not None else secrets.randbits(64))
+    estilo = estilo or rnd.choice(list(ESTILOS_FOTO))
+    L = lado * 2  # desenha no dobro do tamanho e reduz no fim: bordas lisas
+    img = Image.new("RGB", (L, L))
+    d = ImageDraw.Draw(img)
+    h = rnd.random()
+
+    if estilo in ("por_do_sol", "montanhas", "mar"):
+        if estilo == "por_do_sol":
+            ceu = [_cor(rnd, h + 0.7, (0.5, 0.7), (0.35, 0.5)), _cor(rnd, 0.95, (0.6, 0.8), (0.85, 1)),
+                   _cor(rnd, 0.08, (0.6, 0.9), (0.95, 1)), _cor(rnd, 0.13, (0.4, 0.7), (1, 1))]
+        else:
+            ceu = [_cor(rnd, 0.58, (0.5, 0.7), (0.75, 0.9)), _cor(rnd, 0.55, (0.2, 0.35), (0.95, 1)),
+                   _cor(rnd, 0.12, (0.05, 0.2), (1, 1))]
+        horizonte = int(L * rnd.uniform(0.55, 0.68))
+        _gradiente(img, ceu, 0, horizonte)
+        sol_r = L * rnd.uniform(0.08, 0.14)
+        sx, sy = L * rnd.uniform(0.3, 0.7), horizonte - sol_r * rnd.uniform(0.3, 1.6)
+        sol = (255, 236, 180) if estilo == "por_do_sol" else (255, 250, 225)
+        brilho = Image.new("L", (L, L), 0)
+        ImageDraw.Draw(brilho).ellipse([sx - sol_r * 2.2, sy - sol_r * 2.2, sx + sol_r * 2.2, sy + sol_r * 2.2], fill=110)
+        img.paste(sol, mask=brilho.filter(ImageFilter.GaussianBlur(L * 0.05)))
+        d.ellipse([sx - sol_r, sy - sol_r, sx + sol_r, sy + sol_r], fill=sol)
+        if estilo == "mar":
+            mar = [_cor(rnd, 0.55, (0.5, 0.7), (0.65, 0.8)), _cor(rnd, 0.6, (0.6, 0.8), (0.3, 0.45))]
+            _gradiente(img, mar, horizonte, L)
+            for i in range(14):
+                y = horizonte + (L - horizonte) * (i + 1) / 15
+                amp, fase = L * 0.006 * (1 + i * 0.3), rnd.uniform(0, 6.3)
+                pts = [(x, y + amp * math.sin(x / (L * 0.04) + fase)) for x in range(0, L + 1, 12)]
+                d.line(pts, fill=_mistura(mar[0], (255, 255, 255), 0.35), width=max(2, int(L * 0.003 * (1 + i * 0.15))))
+            d.line([(sx - sol_r * 1.5, horizonte + 8), (sx + sol_r * 1.5, horizonte + 8)], fill=sol, width=int(L * 0.006))
+        else:
+            camadas = 4 if estilo == "montanhas" else 3
+            perto = (25, 20, 45) if estilo == "por_do_sol" else _cor(rnd, 0.6, (0.3, 0.5), (0.2, 0.3))
+            longe = _mistura(ceu[-2], perto, 0.35)
+            for i in range(camadas):
+                t = i / max(1, camadas - 1)
+                base = horizonte + (L - horizonte) * t * 0.9
+                cor = _mistura(longe, perto, t)
+                d.polygon(_serra(rnd, L, base, L * (0.28 - 0.05 * i), rnd.randint(3, 6)), fill=cor)
+                if estilo == "montanhas" and i == 0:  # neblina leve entre as camadas
+                    img = Image.blend(img, Image.new("RGB", (L, L), ceu[-1]), 0.12)
+                    d = ImageDraw.Draw(img)
+    elif estilo == "noite":
+        _gradiente(img, [_cor(rnd, 0.66, (0.7, 0.9), (0.08, 0.15)), _cor(rnd, h * 0.2 + 0.68, (0.5, 0.7), (0.3, 0.45))])
+        for _ in range(260):
+            x, y, r = rnd.uniform(0, L), rnd.uniform(0, L * 0.8), rnd.choice((1.5, 2, 2.5, 3, 4, 5))
+            c = int(rnd.uniform(150, 255))
+            d.ellipse([x - r, y - r, x + r, y + r], fill=(c, c, min(255, c + 20)))
+        mx, my, mr = L * rnd.uniform(0.25, 0.75), L * rnd.uniform(0.2, 0.38), L * rnd.uniform(0.09, 0.13)
+        halo = Image.new("L", (L, L), 0)
+        ImageDraw.Draw(halo).ellipse([mx - mr * 2, my - mr * 2, mx + mr * 2, my + mr * 2], fill=70)
+        img.paste((255, 250, 220), mask=halo.filter(ImageFilter.GaussianBlur(L * 0.04)))
+        d = ImageDraw.Draw(img)
+        d.ellipse([mx - mr, my - mr, mx + mr, my + mr], fill=(252, 246, 215))
+        if rnd.random() < 0.6:  # lua crescente
+            dx = mr * rnd.uniform(0.45, 0.7)
+            fundo = img.getpixel((int(min(L - 1, mx + mr * 1.6)), int(my)))
+            d.ellipse([mx - mr + dx, my - mr - dx * 0.3, mx + mr + dx, my + mr - dx * 0.3], fill=fundo)
+        d.polygon(_serra(rnd, L, L * 0.97, L * 0.22, 5), fill=(12, 10, 28))
+    elif estilo in ("abstrato", "bolhas"):
+        escuro = estilo == "bolhas"
+        fundo = [_cor(rnd, h, (0.5, 0.8), (0.12, 0.22)), _cor(rnd, h + 0.1, (0.5, 0.8), (0.25, 0.35))] if escuro \
+            else [_cor(rnd, h, (0.25, 0.45), (0.95, 1)), _cor(rnd, h + 0.15, (0.3, 0.5), (0.9, 1))]
+        _gradiente(img, fundo)
+        camada = Image.new("RGB", (L, L))
+        camada.paste(img)
+        dc = ImageDraw.Draw(camada)
+        qtd = rnd.randint(20, 34) if escuro else rnd.randint(5, 8)
+        for _ in range(qtd):
+            r = L * (rnd.uniform(0.03, 0.12) if escuro else rnd.uniform(0.15, 0.35))
+            x, y = rnd.uniform(0, L), rnd.uniform(0, L)
+            cor = _cor(rnd, h + rnd.uniform(-0.2, 0.35), (0.35, 0.7) if escuro else (0.4, 0.8),
+                       (0.9, 1) if escuro else (0.85, 1))
+            dc.ellipse([x - r, y - r, x + r, y + r], fill=cor)
+        if escuro:
+            img = Image.blend(img, camada.filter(ImageFilter.GaussianBlur(L * 0.006)), 0.7)
+        else:
+            img = camada.filter(ImageFilter.GaussianBlur(L * 0.09))
+    elif estilo == "geometrico":
+        paleta = [_cor(rnd, h + k * 0.18, (0.45, 0.75), (0.75, 0.98)) for k in range(4)] + [(250, 244, 232), (40, 40, 52)]
+        n = rnd.choice((2, 3, 4))
+        t = -(-L // n)
+        for i in range(n):
+            for j in range(n):
+                fundo, frente = rnd.sample(paleta, 2)
+                q = Image.new("RGB", (t, t), fundo)  # cada quadrado à parte: nada vaza para o vizinho
+                dq = ImageDraw.Draw(q)
+                forma = rnd.randrange(5)
+                if forma == 0:
+                    dq.ellipse([t * 0.12, t * 0.12, t * 0.88, t * 0.88], fill=frente)
+                elif forma == 1:
+                    cx, cy = rnd.choice(((0, 0), (t, 0), (0, t), (t, t)))
+                    dq.ellipse([cx - t, cy - t, cx + t, cy + t], fill=frente)
+                elif forma == 2:
+                    dq.polygon([(0, t), (t / 2, 0), (t, t)], fill=frente)
+                elif forma == 3:
+                    dq.pieslice([0, t * 0.1, t, t * 1.9], 180, 360, fill=frente)
+                else:
+                    for k in range(4):
+                        dq.rectangle([0, k * t / 4, t, k * t / 4 + t / 9], fill=frente)
+                img.paste(q, (i * t, j * t))
+    elif estilo == "gato":
+        _gradiente(img, [_cor(rnd, h, (0.2, 0.35), (0.95, 1)), _cor(rnd, h + 0.08, (0.25, 0.4), (0.88, 0.95))])
+        pelo = rnd.choice([(240, 150, 70), (130, 130, 140), (45, 42, 50), (245, 240, 232), (215, 180, 140)])
+        escuro = sum(pelo) < 300
+        cx, cy, r = L / 2, L * 0.56, L * 0.3
+        for lado_o in (-1, 1):  # orelhas
+            d.polygon([(cx + lado_o * r * 0.95, cy - r * 0.35), (cx + lado_o * r * 0.75, cy - r * 1.25),
+                       (cx + lado_o * r * 0.2, cy - r * 0.8)], fill=pelo)
+            d.polygon([(cx + lado_o * r * 0.82, cy - r * 0.5), (cx + lado_o * r * 0.72, cy - r * 1.02),
+                       (cx + lado_o * r * 0.38, cy - r * 0.78)], fill=(245, 170, 180))
+        d.ellipse([cx - r, cy - r * 0.85, cx + r, cy + r * 0.85], fill=pelo)
+        olho = rnd.choice([(110, 190, 90), (240, 190, 60), (90, 160, 220)])
+        for lado_o in (-1, 1):
+            ox, oy = cx + lado_o * r * 0.4, cy - r * 0.05
+            d.ellipse([ox - r * 0.16, oy - r * 0.2, ox + r * 0.16, oy + r * 0.2], fill=olho)
+            d.ellipse([ox - r * 0.06, oy - r * 0.17, ox + r * 0.06, oy + r * 0.17], fill=(20, 20, 20))
+            d.ellipse([ox - r * 0.02 + r * 0.05, oy - r * 0.12, ox + r * 0.05 + r * 0.05, oy - r * 0.04], fill=(255, 255, 255))
+        d.polygon([(cx - r * 0.09, cy + r * 0.22), (cx + r * 0.09, cy + r * 0.22), (cx, cy + r * 0.33)], fill=(240, 130, 150))
+        linha = (235, 235, 235) if escuro else (60, 50, 50)
+        lw = max(3, int(L * 0.004))
+        d.arc([cx - r * 0.2, cy + r * 0.22, cx, cy + r * 0.45], 0, 180, fill=linha, width=lw)
+        d.arc([cx, cy + r * 0.22, cx + r * 0.2, cy + r * 0.45], 0, 180, fill=linha, width=lw)
+        for lado_o in (-1, 1):
+            for k in (-1, 0, 1):
+                d.line([(cx + lado_o * r * 0.3, cy + r * 0.3 + k * r * 0.07),
+                        (cx + lado_o * r * 1.15, cy + r * 0.22 + k * r * 0.16)], fill=linha, width=lw)
+    elif estilo == "patinha":
+        fundo = _cor(rnd, h, (0.25, 0.45), (0.9, 1))
+        d.rectangle([0, 0, L, L], fill=fundo)
+        cor = _cor(rnd, h + 0.5, (0.45, 0.7), (0.45, 0.7))
+        clara = _mistura(fundo, cor, 0.18)
+
+        def pata(cx, cy, r, c, ang=0.0):
+            def gira(x, y):
+                return (cx + x * math.cos(ang) - y * math.sin(ang), cy + x * math.sin(ang) + y * math.cos(ang))
+            px, py = gira(0, r * 0.35)
+            d.ellipse([px - r * 0.55, py - r * 0.45, px + r * 0.55, py + r * 0.45], fill=c)
+            for dx, dy in ((-0.62, -0.35), (-0.22, -0.72), (0.22, -0.72), (0.62, -0.35)):
+                tx, ty = gira(dx * r, dy * r)
+                d.ellipse([tx - r * 0.2, ty - r * 0.25, tx + r * 0.2, ty + r * 0.25], fill=c)
+        for _ in range(18):
+            pata(rnd.uniform(0, L), rnd.uniform(0, L), L * 0.05, clara, rnd.uniform(-0.6, 0.6))
+        pata(L / 2, L / 2, L * 0.3, cor, rnd.uniform(-0.25, 0.25))
+    else:  # flor
+        _gradiente(img, [_cor(rnd, h, (0.2, 0.4), (0.92, 1)), _cor(rnd, h + 0.1, (0.3, 0.5), (0.8, 0.92))])
+        for k in range(rnd.choice((1, 1, 3))):
+            cx, cy = (L / 2, L / 2) if k == 0 else (rnd.uniform(0.15, 0.85) * L, rnd.uniform(0.15, 0.85) * L)
+            r = L * (0.3 if k == 0 else rnd.uniform(0.1, 0.16))
+            cor = _cor(rnd, h + 0.5 + rnd.uniform(-0.1, 0.1), (0.45, 0.75), (0.85, 1))
+            borda = _mistura(cor, (255, 255, 255), 0.35)
+            n = rnd.choice((5, 6, 7, 8))
+            petala = Image.new("RGBA", (int(r * (2.6 / n + 0.12)), int(r * 0.95)), (0, 0, 0, 0))
+            dp = ImageDraw.Draw(petala)
+            dp.ellipse([0, 0, petala.width - 1, petala.height - 1], fill=cor + (255,), outline=borda + (255,),
+                       width=max(2, int(r * 0.02)))
+            dp.ellipse([petala.width * 0.35, petala.height * 0.12, petala.width * 0.65, petala.height * 0.55],
+                       fill=borda + (255,))
+            for i in range(n):
+                ang = 360 * i / n
+                p_rot = petala.rotate(-ang, expand=True, resample=Image.BICUBIC)
+                dist = r * 0.52
+                px = cx + dist * math.sin(math.radians(ang)) - p_rot.width / 2
+                py = cy - dist * math.cos(math.radians(ang)) - p_rot.height / 2
+                img.paste(p_rot, (int(px), int(py)), p_rot)
+            d = ImageDraw.Draw(img)
+            miolo = r * 0.28
+            d.ellipse([cx - miolo, cy - miolo, cx + miolo, cy + miolo], fill=_cor(rnd, 0.12, (0.6, 0.9), (0.9, 1)))
+    img = img.resize((lado, lado), Image.LANCZOS)
+    img.save(caminho, quality=92)
+    return estilo
+
+
+def gerar_fotos(n, pasta=None):
+    """Gera n fotos novas na pasta do banco (estilos variados). Devolve os nomes."""
+    pasta = pasta or DIR_FOTOS
+    os.makedirs(pasta, exist_ok=True)
+    estilos = list(ESTILOS_FOTO)
+    secrets.SystemRandom().shuffle(estilos)
+    nomes = []
+    for i in range(n):
+        estilo = estilos[i % len(estilos)]
+        nome = f"{estilo}_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(2)}.jpg"
+        gerar_foto(os.path.join(pasta, nome), estilo)
+        nomes.append(nome)
+    return nomes
+
+
+EMAIL_API_PADRAO ="https://mail.scalefleet.com.br/painel-api"
+EMAIL_INTERVALO_S = 10  # igual ao site
+
+TEXTOS_EXEMPLO = [
+    {"texto": "{saudacao} família e amigos do nosso MMORPG favorito!", "enter": True},
+]
+
+TEMAS = {
+    "claro": {
+        "bg": "#f3f4f6", "surface": "#ffffff", "hover": "#eef3ff", "border": "#e1e4ea",
+        "text": "#1d2433", "muted": "#6b7280", "accent": "#2563eb", "accent_hover": "#1d4ed8",
+        "on_accent": "#ffffff", "badge_bg": "#e6edff", "badge_fg": "#1d4ed8",
+        "flash": "#dcfce7", "ok": "#16a34a", "erro": "#dc2626", "input": "#ffffff",
+    },
+    "escuro": {
+        "bg": "#14161b", "surface": "#1e2128", "hover": "#272b35", "border": "#2d313b",
+        "text": "#e8eaef", "muted": "#9aa1ad", "accent": "#4f8cff", "accent_hover": "#6b9dff",
+        "on_accent": "#ffffff", "badge_bg": "#24324d", "badge_fg": "#9cbcff",
+        "flash": "#183d27", "ok": "#22c55e", "erro": "#f87171", "input": "#1e2128",
+    },
+    "alto contraste": {
+        "bg": "#000000", "surface": "#000000", "hover": "#262600", "border": "#ffffff",
+        "text": "#ffff00", "muted": "#ffffff", "accent": "#ffff00", "accent_hover": "#ffffff",
+        "on_accent": "#000000", "badge_bg": "#ffff00", "badge_fg": "#000000",
+        "flash": "#004400", "ok": "#00ff00", "erro": "#ff6666", "input": "#000000",
+    },
+}
+NOMES_TEMA = [("claro", "Claro"), ("escuro", "Escuro"), ("alto contraste", "Alto contraste")]
+
+
+def saudacao(agora=None):
+    hora = (agora or time.localtime()).tm_hour
+    if 5 <= hora < 12:
+        return "Bom dia"
+    if 12 <= hora < 18:
+        return "Boa tarde"
+    return "Boa noite"
+
+
+def expandir(texto):
+    """Troca as variáveis do texto pelo valor atual."""
+    s = saudacao()
+    for nome in ("{saudacao}", "{saudação}"):
+        texto = texto.replace(nome, s)
+    return texto
+
+
+def passo_valido(p):
+    if not isinstance(p, dict):
+        return False
+    if p.get("texto") is True:
+        return True
+    if isinstance(p.get("tecla"), int):
+        return True
+    return isinstance(p.get("x"), int) and isinstance(p.get("y"), int)
+
+
+def dividir_passos(passos):
+    """Separa os passos de antes e de depois do ponto onde o texto entra."""
+    passos = passos or []
+    i = next((n for n, p in enumerate(passos) if p.get("texto")), len(passos))
+    return passos[:i], passos[i + 1:]
+
+
+def descrever_passos(passos):
+    nomes = {4: "Voltar", 3: "Início", 187: "Apps recentes"}
+    partes = []
+    for p in passos:
+        if p.get("texto"):
+            partes.append("TEXTO")
+        elif "tecla" in p:
+            partes.append(nomes.get(p["tecla"], "Tecla"))
+        else:
+            partes.append("Toque")
+    return " → ".join(partes)
+
+
+def rotulo_espera(ms):
+    return next((r for v, r in ESPERAS if v == ms), f"{ms / 1000:g} s".replace(".", ","))
+
+
+def nome_seguro(nome):
+    """Nome que pode virar arquivo ou pasta no Windows."""
+    nome = "".join(c for c in str(nome) if c not in '\\/:*?"<>|' and ord(c) >= 32)
+    return nome.strip().strip(".").strip()[:60]
+
+
+def listar_gravacoes():
+    """[(pasta, [nomes das gravações])], em ordem alfabética. Cria a pasta Geral se faltar."""
+    os.makedirs(os.path.join(DIR_GRAV, PASTA_PADRAO), exist_ok=True)
+    pastas = []
+    for pasta in sorted(os.listdir(DIR_GRAV), key=str.lower):
+        caminho = os.path.join(DIR_GRAV, pasta)
+        if os.path.isdir(caminho):
+            nomes = [f[:-5] for f in os.listdir(caminho) if f.lower().endswith(".json")]
+            pastas.append((pasta, sorted(nomes, key=str.lower)))
+    return pastas
+
+
+def arquivo_gravacao(pasta, nome):
+    return os.path.join(DIR_GRAV, pasta, nome + ".json")
+
+
+ACOES_GRAVACAO = ("replay", "usar")  # o que a tecla de uma gravação faz
+
+
+def ler_gravacao(caminho):
+    """{"passos": [...], "atalho": {...} ou None, "acao": "replay" ou "usar"}"""
+    with open(caminho, encoding="utf-8-sig") as f:
+        dados = json.load(f)
+    passos = dados.get("passos") if isinstance(dados, dict) else dados
+    if not (isinstance(passos, list) and all(passo_valido(p) for p in passos)
+            and any("x" in p or "tecla" in p for p in passos)):
+        raise ValueError("não é uma gravação de passos")
+    if not any(p.get("texto") for p in passos):
+        passos.append({"texto": True})
+    extra = dados if isinstance(dados, dict) else {}
+    atalho = extra.get("atalho")
+    acao = extra.get("acao")
+    return {"passos": passos, "atalho": atalho if atalho_valido(atalho) else None,
+            "acao": acao if acao in ACOES_GRAVACAO else "replay"}
+
+
+def ler_passos(caminho):
+    return ler_gravacao(caminho)["passos"]
+
+
+def escrever_passos(caminho, passos, atalho=None, acao="replay"):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = caminho + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"gravacao_painel_textos": 1, "passos": passos, "atalho": atalho, "acao": acao}, f,
+                  ensure_ascii=False, indent=2)
+    os.replace(tmp, caminho)
+
+
+def nome_livre(pasta, base):
+    """"Gravação 1", "Gravação 2"... ou "Nome (2)" se o nome já existir na pasta."""
+    if base == "Gravação":
+        n = 1
+        while os.path.exists(arquivo_gravacao(pasta, f"Gravação {n}")):
+            n += 1
+        return f"Gravação {n}"
+    nome, n = base, 2
+    while os.path.exists(arquivo_gravacao(pasta, nome)):
+        nome, n = f"{base} ({n})", n + 1
+    return nome
+
+
+def dar_teclas_padrao(textos):
+    """Mensagens sem o campo "atalho" (arquivos antigos) ganham F1, F2... pela posição."""
+    usados = {t["atalho"]["nome"] for t in textos if t.get("atalho")}
+    for i, t in enumerate(textos):
+        if "atalho" not in t:
+            livre = i < MAX_ATALHOS and f"F{i + 1}" not in usados
+            t["atalho"] = atalho_f(i + 1) if livre else None
+            if livre:
+                usados.add(f"F{i + 1}")
+    return textos
+
+
+def sugerir_teclas_acoes(dados):
+    """Ações novas ganham a tecla sugerida (F11..F7) uma vez, se nenhuma mensagem ou ação já usa."""
+    cfg = dados["config"]
+    acoes, ja_sugeridas = cfg.get("atalhos_acoes"), cfg.get("acoes_sugeridas")
+    if isinstance(acoes, dict):
+        acoes = {k: a for k, a in acoes.items() if k in NOMES_ACOES and atalho_valido(a)}
+        if not isinstance(ja_sugeridas, list):  # versão anterior: só existiam estas quatro
+            ja_sugeridas = ["assistente", "codigo", "senha", "bio"]
+    else:
+        acoes, ja_sugeridas = {}, []
+    usadas = {t["atalho"]["nome"] for t in dados["textos"] if t.get("atalho")} | {a["nome"] for a in acoes.values()}
+    for k, n in ACOES_PADRAO.items():
+        if k not in ja_sugeridas:
+            if f"F{n}" not in usadas and k not in acoes:
+                acoes[k] = atalho_f(n)
+                usadas.add(f"F{n}")
+            ja_sugeridas.append(k)
+    cfg["atalhos_acoes"], cfg["acoes_sugeridas"] = acoes, list(ja_sugeridas)
+
+
+def carregar():
+    dados = {"config": dict(CONFIG_PADRAO), "textos": dar_teclas_padrao([dict(t) for t in TEXTOS_EXEMPLO])}
+    try:
+        with open(ARQUIVO, encoding="utf-8-sig") as f:  # aceita o BOM que o Bloco de Notas põe
+            bruto = json.load(f)
+    except FileNotFoundError:
+        sugerir_teclas_acoes(dados)
+        return dados
+    except (OSError, ValueError) as e:
+        messagebox.showwarning("textos.json", f"Não consegui ler textos.json ({e}).\nUsando valores padrão.")
+        sugerir_teclas_acoes(dados)
+        return dados
+
+    if isinstance(bruto, list):  # formato antigo: lista de strings
+        bruto = {"textos": bruto}
+    dados["config"].update(bruto.get("config", {}))
+    textos = []
+    for t in bruto.get("textos", []):
+        if isinstance(t, str):
+            t = {"texto": t}
+        if isinstance(t, dict) and str(t.get("texto", "")).strip():
+            reg = {"texto": str(t["texto"]), "enter": bool(t.get("enter", False))}
+            if "atalho" in t:
+                reg["atalho"] = t["atalho"] if atalho_valido(t["atalho"]) else None
+            textos.append(reg)
+    dados["textos"] = dar_teclas_padrao(textos)
+    cfg = dados["config"]
+    if cfg["tema"] == "normal":  # nome antigo
+        cfg["tema"] = "claro"
+    if cfg["tema"] not in TEMAS:
+        cfg["tema"] = "claro"
+    if cfg["lado"] not in ("direita", "esquerda"):
+        cfg["lado"] = "direita"
+    # Versão anterior guardava um ponto só ("caixa"): vira um passo seguido do texto.
+    caixa = cfg.pop("caixa", None)
+    tocar = cfg.pop("tocar_caixa", True)
+    if passo_valido(caixa) and not cfg.get("passos"):
+        cfg["passos"] = [{"x": caixa["x"], "y": caixa["y"], "espera_ms": 0}, {"texto": True}]
+        cfg["usar_passos"] = bool(tocar)
+    passos = cfg.get("passos")
+    cfg["passos"] = [p for p in passos if passo_valido(p)] if isinstance(passos, list) else []
+    if cfg["passos"] and not any(p.get("texto") for p in cfg["passos"]):
+        cfg["passos"].append({"texto": True})
+    a = cfg.get("gravacao_ativa")
+    if not (isinstance(a, list) and len(a) == 2 and all(isinstance(x, str) and x for x in a)):
+        cfg["gravacao_ativa"] = None
+    if not isinstance(cfg.get("pastas_fechadas"), list):
+        cfg["pastas_fechadas"] = []
+    senhas = cfg.get("senhas")
+    cfg["senhas"] = [s for s in senhas if isinstance(s, dict) and isinstance(s.get("senha"), str)][:MAX_SENHAS] \
+        if isinstance(senhas, list) else []
+    contas = cfg.get("contas")
+    cfg["contas"] = [{k: str(c.get(k) or "") for k in ("email", "senha", "onde", "quando", "nascimento")}
+                     for c in contas if isinstance(c, dict) and (c.get("email") or c.get("senha"))] \
+        if isinstance(contas, list) else []
+    ocultos = cfg.get("emails_ocultos")
+    cfg["emails_ocultos"] = [e for e in ocultos if isinstance(e, str)] if isinstance(ocultos, list) else []
+    if not isinstance(cfg.get("bios"), list):
+        cfg["bios"] = None
+    proxies = cfg.get("proxies")
+    cfg["proxies"] = [p for p in proxies if isinstance(p, str) and p] if isinstance(proxies, list) else []
+    if not isinstance(cfg.get("proxy_atual"), str):
+        cfg["proxy_atual"] = ""
+    leves = cfg.get("leve_android")
+    cfg["leve_android"] = [a for a in leves if isinstance(a, str)] if isinstance(leves, list) else []
+    sugerir_teclas_acoes(dados)
+    if not cfg.get("studio_prioridade"):  # uma vez só: depois vale o que for escolhido no menu ⚙
+        cfg["app_ao_ligar"] = TIKTOK_STUDIO
+        cfg["studio_prioridade"] = True
+    usadas = cfg.get("fotos_usadas")
+    cfg["fotos_usadas"] = {str(k): str(v) for k, v in usadas.items()} if isinstance(usadas, dict) else {}
+    try:
+        cfg["espera_passos_ms"] = max(0, int(cfg.get("espera_passos_ms", 1000)))
+    except (TypeError, ValueError):
+        cfg["espera_passos_ms"] = 1000
+    return dados
+
+
+def gravar(dados):
+    tmp = ARQUIVO + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ARQUIVO)
+
+
+# ---------------------------------------------------------------- registro de erros
+
+ARQUIVO_ERROS = os.path.join(PASTA, "erros.log")
+_arquivo_falhas = None  # aberto o tempo todo para o faulthandler (quedas do próprio Python)
+
+
+def registrar(texto, exc_info=None):
+    """Acrescenta uma linha (e o traceback, se houver) em erros.log. Nunca levanta erro."""
+    try:
+        import traceback
+        with open(ARQUIVO_ERROS, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {texto}\n")
+            if exc_info and exc_info[0]:
+                f.write("".join(traceback.format_exception(*exc_info)))
+    except Exception:
+        pass
+
+
+def instalar_registro_erros(root):
+    """Todo erro não tratado (da janela, das threads e quedas do Python) vai para erros.log."""
+    global _arquivo_falhas
+    try:  # não deixa o arquivo crescer para sempre
+        if os.path.getsize(ARQUIVO_ERROS) > 1_000_000:
+            os.replace(ARQUIVO_ERROS, ARQUIVO_ERROS + ".antigo")
+    except OSError:
+        pass
+    sys.excepthook = lambda *e: registrar("ERRO geral", e)
+    threading.excepthook = lambda a: registrar(
+        f"ERRO na thread {a.thread.name if a.thread else '?'}", (a.exc_type, a.exc_value, a.exc_traceback))
+    root.report_callback_exception = lambda *e: registrar("ERRO na janela", e)
+    try:
+        import faulthandler
+        _arquivo_falhas = open(ARQUIVO_ERROS, "a", encoding="utf-8")
+        faulthandler.enable(_arquivo_falhas)
+    except Exception:
+        pass
+
+
+def achar_adb(configurado=""):
+    if configurado and os.path.isfile(configurado):
+        return configurado
+    no_path = shutil.which("adb")
+    if no_path:
+        return no_path
+    candidatos = [
+        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
+        os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+        os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
+    ]
+    for c in candidatos:
+        if os.path.isfile(c):
+            return c
+    return "adb"
+
+
+def achar_emulador(configurado="", adb=""):
+    """Caminho do emulator do Android SDK, ou None."""
+    if configurado and os.path.isfile(configurado):
+        return configurado
+    exe = "emulator.exe" if WINDOWS else "emulator"
+    raizes = []
+    if adb and os.path.isabs(adb):  # .../Sdk/platform-tools/adb -> .../Sdk
+        raizes.append(os.path.dirname(os.path.dirname(adb)))
+    raizes += [os.environ.get("ANDROID_HOME", ""), os.environ.get("ANDROID_SDK_ROOT", ""),
+               os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk") if WINDOWS else "",
+               os.path.expanduser("~/Android/Sdk"), os.path.expanduser("~/Library/Android/sdk")]
+    for r in raizes:
+        c = os.path.join(r, "emulator", exe) if r else ""
+        if c and os.path.isfile(c):
+            return c
+    return shutil.which("emulator")
+
+
+# ---------------------------------------------------------------- proxy do emulador
+
+ARQ_PROXIES = "proxies_lista.txt"  # um proxy por linha (ip:porta ou http://ip:porta; socks é ignorado)
+
+
+def arquivo_proxies():
+    """Caminho do proxies_lista.txt: ao lado do painel ou na pasta de cima (quando roda do dist)."""
+    for pasta in (PASTA, os.path.dirname(PASTA)):
+        caminho = os.path.join(pasta, ARQ_PROXIES)
+        if os.path.isfile(caminho):
+            return caminho
+    return None
+
+
+def ler_lista_proxies():
+    """(proxies HTTP "ip:porta" do arquivo, caminho do arquivo ou None)."""
+    caminho = arquivo_proxies()
+    if not caminho:
+        return [], None
+    vistos = {}
+    with open(caminho, "r", encoding="utf-8", errors="ignore") as f:
+        for linha in f:
+            p = proxy_http(linha)
+            if p:
+                vistos[p] = True
+    return list(vistos), caminho
+
+
+FONTES_PROXIES = (  # listas públicas de proxies HTTP grátis (texto, um ip:porta por linha)
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+)
+MAX_PROXIES_ARQUIVO = 20000  # o arquivo não cresce para sempre: os HTTP mais antigos saem primeiro
+
+
+def proxy_http(linha):
+    """"ip:porta" de uma linha (aceita http://), ou None se for socks/inválida."""
+    l = linha.strip()
+    low = l.lower()
+    if not l or l.startswith("#") or low.startswith("socks"):
+        return None
+    for pref in ("http://", "https://"):
+        if low.startswith(pref):
+            l = l[len(pref):]
+    l = l.split()[0] if l else l
+    if l.count(":") == 1 and l.split(":")[1].isdigit() and l.split(":")[0].count(".") == 3:
+        return l
+    return None
+
+
+def baixar_proxies_gratis(avisar=lambda m: None):
+    """Baixa as listas de FONTES_PROXIES. Devolve a lista de "ip:porta" (sem repetir)."""
+    import urllib.request
+    achados = {}
+    for url in FONTES_PROXIES:
+        try:
+            pedido = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(pedido, timeout=15) as r:
+                for linha in r.read().decode(errors="ignore").splitlines():
+                    p = proxy_http(linha)
+                    if p:
+                        achados[p] = True
+            avisar(f"Baixando proxies grátis… {len(achados)} até agora.")
+        except Exception as e:
+            registrar(f"proxy: fonte {url.split('/')[2]} falhou ({e.__class__.__name__}: {e})")
+    return list(achados)
+
+
+def juntar_no_arquivo(novos):
+    """Acrescenta ao proxies_lista.txt os proxies que ainda não estão lá. Devolve quantos entraram."""
+    caminho = arquivo_proxies() or os.path.join(PASTA, ARQ_PROXIES)
+    try:
+        with open(caminho, "r", encoding="utf-8", errors="ignore") as f:
+            linhas = [l.rstrip("\r\n") for l in f if l.strip()]
+    except FileNotFoundError:
+        linhas = []
+    ja = {proxy_http(l) for l in linhas} - {None}
+    entram = [p for p in novos if p not in ja]
+    linhas += entram
+    sobra = sum(1 for l in linhas if proxy_http(l)) - MAX_PROXIES_ARQUIVO
+    if sobra > 0:  # tira os HTTP mais antigos (do começo do arquivo); socks e comentários ficam
+        mantidas = []
+        for l in linhas:
+            if sobra > 0 and proxy_http(l):
+                sobra -= 1
+                continue
+            mantidas.append(l)
+        linhas = mantidas
+    tmp = caminho + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(linhas) + "\n")
+    os.replace(tmp, caminho)
+    return len(entram)
+
+
+_meu_ip = None
+
+
+def meu_ip_real():
+    """IP real do PC (sem proxy), consultado uma vez, para não aceitar proxy que não esconde nada."""
+    global _meu_ip
+    if _meu_ip is None:
+        import urllib.request
+        try:
+            with urllib.request.urlopen("http://api.ipify.org", timeout=8) as r:
+                _meu_ip = r.read(64).decode(errors="ignore").strip()
+        except Exception:
+            _meu_ip = ""
+    return _meu_ip
+
+
+def ip_pelo_proxy(proxy, timeout=6):
+    """Testa o proxy pelo PC e devolve o IP público de saída, ou None se não funcionar."""
+    import ipaddress
+    import urllib.request
+    abridor = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+    try:
+        with abridor.open("http://api.ipify.org", timeout=timeout) as r:
+            ip = r.read(64).decode(errors="ignore").strip()
+        if not ipaddress.ip_address(ip).is_global:
+            return None
+    except Exception:
+        return None
+    return ip if ip != meu_ip_real() else None
+
+
+# ---------------------------------------------------------------- emulador leve
+
+# Ajustes do config.ini do aparelho virtual (o painel aplica antes de ligar, se "emulador_leve").
+# A resolução fica como está: as gravações guardam toques em pixels da tela.
+CONFIG_LEVE = {
+    "hw.camera.back": "none", "hw.camera.front": "none",   # a cena 3D da câmera pesa
+    "hw.audioInput": "no", "hw.gps": "no", "hw.gyroscope": "no",
+    "hw.sensors.light": "no", "hw.sensors.magnetic_field": "no", "hw.sensors.pressure": "no",
+    "hw.sensors.proximity": "no",
+    "showDeviceFrame": "no",
+    "fastboot.forceColdBoot": "no", "fastboot.forceFastBoot": "yes",  # Quick Boot: liga em segundos
+    "vm.heapSize": "384",
+}
+# Apps do Google que ninguém usa no emulador: desativados (não apagados) na primeira vez que ele liga.
+# Para reativar um: adb shell pm enable <pacote>
+APPS_PESADOS = (
+    "com.google.android.youtube", "com.google.android.gm", "com.google.android.apps.maps",
+    "com.google.android.apps.youtube.music", "com.google.android.apps.messaging", "com.google.android.calendar",
+    "com.google.android.apps.docs", "com.google.android.apps.wellbeing", "com.google.android.googlequicksearchbox",
+    "com.google.android.apps.restore", "com.google.android.projection.gearhead", "com.google.android.apps.safetyhub",
+)
+
+
+def ajustar_config_ini(caminho, valores):
+    """Troca/acrescenta chaves no config.ini do aparelho. Guarda o original uma vez (config.ini.antes-leve).
+    Devolve True se mudou algo."""
+    with open(caminho, "r", encoding="utf-8", errors="replace") as f:
+        linhas = f.read().splitlines()
+    faltam, mudou, novas = dict(valores), False, []
+    for l in linhas:
+        chave = l.split("=", 1)[0].strip()
+        if chave in faltam:
+            nova = f"{chave}={faltam.pop(chave)}"
+            mudou |= nova != l
+            l = nova
+        novas.append(l)
+    if faltam:
+        novas += [f"{k}={v}" for k, v in faltam.items()]
+        mudou = True
+    if mudou:
+        copia = caminho + ".antes-leve"
+        if not os.path.exists(copia):
+            shutil.copy2(caminho, copia)
+        with open(caminho, "w", encoding="utf-8") as f:
+            f.write("\n".join(novas) + "\n")
+    return mudou
+
+
+# ---------------------------------------------------------------- adb
+
+class AdbErro(Exception):
+    pass
+
+
+class Adb:
+    """Executa comandos adb numa thread própria, em ordem, sem travar a janela."""
+
+    def __init__(self, cfg, ui):
+        self.cfg = cfg
+        self.ui = ui  # fila de mensagens para a janela
+        self.caminho = achar_adb(cfg.get("adb", ""))
+        self.adbkb_ativo = False
+        self.parar = threading.Event()  # interrompe o replay dos passos
+        self.fila_cmd = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def avisar(self, msg, erro=False):
+        self.ui.put(("status", msg, erro))
+
+    def agendar(self, func, *args):
+        self.fila_cmd.put((func, args))
+
+    def _loop(self):
+        while True:
+            func, args = self.fila_cmd.get()
+            try:
+                func(*args)
+            except AdbErro as e:
+                self.avisar(str(e), erro=True)
+            except Exception as e:  # nunca deixar a thread morrer
+                registrar(f"ERRO no adb ({getattr(func, '__name__', func)})", sys.exc_info())
+                self.avisar(f"Erro inesperado: {e} (detalhes em erros.log)", erro=True)
+
+    def _rodar(self, args, timeout=15):
+        flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
+        try:
+            r = subprocess.run([self.caminho] + args, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=timeout,
+                               creationflags=flags)
+        except FileNotFoundError:
+            raise AdbErro("adb não encontrado. Instale o Android platform-tools "
+                          "ou preencha \"adb\" no textos.json.")
+        except subprocess.TimeoutExpired:
+            raise AdbErro("O adb não respondeu a tempo.")
+        if r.returncode != 0:
+            raise AdbErro((r.stderr or r.stdout).strip() or "Falha no adb.")
+        return r.stdout
+
+    _serial_guardado = (None, 0.0)  # (serial, quando): poupa um "adb devices" antes de cada comando
+
+    def _serial(self, novo=False):
+        if self.cfg.get("serial"):
+            return self.cfg["serial"]
+        serial, quando = self._serial_guardado
+        if serial and not novo and time.monotonic() - quando < 30:
+            return serial
+        saida = self._rodar(["devices"])
+        devs = [l.split("\t")[0] for l in saida.splitlines()[1:] if l.strip().endswith("\tdevice")]
+        if not devs:
+            self._serial_guardado = (None, 0.0)
+            raise AdbErro("Nenhum emulador conectado. Ligue o emulador e tente de novo.")
+        emuladores = [d for d in devs if d.startswith("emulator-")]
+        self._serial_guardado = ((emuladores or devs)[0], time.monotonic())
+        return self._serial_guardado[0]
+
+    def shell(self, *args, timeout=15):
+        try:
+            return self._rodar(["-s", self._serial(), "shell", *args], timeout=timeout)
+        except AdbErro as e:
+            if not re.search(r"not found|offline|no devices", str(e), re.I) or self.cfg.get("serial"):
+                raise
+            # o emulador guardado sumiu (reiniciou ou trocou): pergunta de novo e tenta uma vez
+            return self._rodar(["-s", self._serial(novo=True), "shell", *args], timeout=timeout)
+
+    def tecla(self, codigo):
+        self.shell("input", "keyevent", str(codigo))
+
+    # --- passos gravados (toques no emulador antes e depois do texto)
+
+    def _espera_minima(self):
+        return max(ESPERA_MIN_MS, int(self.cfg.get("espera_passos_ms", 1000)))
+
+    def _esperar(self, passo):
+        ms, minimo = int(passo.get("espera_ms", 0)), self._espera_minima()
+        # A gravação guarda o tempo real entre os toques; a espera mínima deixa o replay mais calmo.
+        self.parar.wait(min(max(ms, minimo), max(ESPERA_MAX_MS, minimo)) / 1000)  # acorda se pedir para parar
+
+    def _executar(self, passos, esperar_primeiro):
+        for n, passo in enumerate(passos):
+            if n or esperar_primeiro:
+                self._esperar(passo)
+            if self.parar.is_set():
+                return
+            if "tecla" in passo:
+                self.tecla(passo["tecla"])
+            else:
+                self.shell("input", "tap", str(passo["x"]), str(passo["y"]))
+
+    def antes_do_texto(self, passos):
+        """Faz os passos até a caixa de texto e espera ela abrir."""
+        antes = dividir_passos(passos)[0]
+        if antes:
+            self._executar(antes, esperar_primeiro=False)
+            espera = max(int(self.cfg.get("atraso_toque_ms", 500)), self._espera_minima())
+            self.parar.wait(espera / 1000)
+
+    def depois_do_texto(self, passos):
+        self._executar(dividir_passos(passos)[1], esperar_primeiro=True)
+
+    def repetir_passos(self, passos):
+        """Replay da gravação inteira, sem enviar texto."""
+        self.parar.clear()
+        try:
+            self._executar([p for p in passos if not p.get("texto")], esperar_primeiro=False)
+        finally:
+            self.ui.put(("replay_fim", self.parar.is_set()))
+
+    def testar_passos(self, passos):
+        self.parar.clear()
+        self.antes_do_texto(passos)
+        n = len(dividir_passos(passos)[0])
+        self.avisar(f"Fiz {n} passo{'s' if n != 1 else ''} até a caixa (sem enviar texto).")
+
+    # --- gravar: escuta os toques de verdade na tela do emulador
+
+    def _tamanho(self):
+        saida = self.shell("wm", "size")
+        tamanhos = dict(re.findall(r"(Physical|Override) size: (\d+x\d+)", saida))
+        return tuple(map(int, (tamanhos.get("Override") or tamanhos["Physical"]).split("x")))
+
+    def _rotacao(self):
+        m = re.search(r"mCurrentRotation=ROTATION_(\d+)", self.shell("dumpsys", "window", "displays"))
+        return (int(m.group(1)) // 90) if m else 0
+
+    def _telas_toque(self):
+        """Valor máximo de X e Y de cada tela de toque: {"/dev/input/eventN": {"X": max, "Y": max}}."""
+        telas, atual = {}, None
+        for linha in self.shell("getevent", "-lp").splitlines():
+            m = re.match(r"add device \d+: (\S+)", linha)
+            if m:
+                atual = m.group(1)
+                continue
+            m = re.search(r"ABS_MT_POSITION_([XY])\s*: .*max (\d+)", linha)
+            if m and atual:
+                telas.setdefault(atual, {})[m.group(1)] = int(m.group(2))
+        return {d: v for d, v in telas.items() if len(v) == 2}
+
+    def _ultimas_posicoes(self):
+        """Última posição tocada de cada tela, segundo o Android: {"/dev/input/eventN": {"X": .., "Y": ..}}."""
+        try:
+            saida = self.shell("dumpsys", "input")
+        except AdbErro:
+            return {}
+        pos, atual = {}, None
+        for linha in saida.splitlines():
+            m = re.search(r"Path: (/dev/input/\S+)", linha)
+            if m:
+                atual = m.group(1)
+                continue
+            m = re.search(r"AbsState:.*ABS_MT_POSITION_X=(-?\d+), ABS_MT_POSITION_Y=(-?\d+)", linha)
+            if m and atual:
+                pos[atual] = {"X": int(m.group(1)), "Y": int(m.group(2))}
+        return pos
+
+    def gravar_toques(self, parar):
+        """Roda numa thread própria até `parar` ser ligado. Manda para a janela:
+        ("grav_pronto",), ("grav_toque", x, y, t), ("grav_tecla", codigo, t) e ("grav_erro", msg)."""
+        try:
+            serial = self._serial()
+            telas = self._telas_toque()
+            if not telas:
+                raise AdbErro("não achei a tela de toque do emulador")
+            larg, alt = self._tamanho()
+            rot = [self._rotacao()]
+            flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
+            proc = subprocess.Popen([self.caminho, "-s", serial, "shell", "getevent", "-l"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                    encoding="utf-8", errors="replace", creationflags=flags)
+        except (AdbErro, KeyError, ValueError, OSError) as e:
+            if not parar.is_set():
+                self.ui.put(("grav_erro", f"Não consegui gravar: {e}"))
+            return
+        parar.proc = proc
+        if parar.is_set():
+            proc.kill()
+
+        def vigiar_rotacao():  # o jogo pode virar a tela no meio da gravação
+            while not parar.wait(0.4):
+                try:
+                    rot[0] = self._rotacao()
+                except Exception:
+                    pass
+        threading.Thread(target=vigiar_rotacao, daemon=True).start()
+
+        # Começa da última posição conhecida: se o toque cair no mesmo ponto do anterior,
+        # o Android não manda a posição de novo, só o "encostou".
+        ultimas = self._ultimas_posicoes()
+        pos = {d: dict(ultimas.get(d, {"X": None, "Y": None})) for d in telas}
+        encostou, avisou = set(), False
+        try:
+            for linha in proc.stdout:
+                if not avisou:  # o getevent respondeu: já está escutando a tela
+                    avisou = True
+                    time.sleep(0.2)
+                    self.ui.put(("grav_pronto",))
+                partes = linha.replace(":", " ").split()
+                if len(partes) < 4:
+                    continue
+                dev, tipo, codigo, valor = partes[0], partes[1], partes[2], partes[3]
+                if tipo == "EV_KEY" and valor == "DOWN" and codigo in TECLAS_GRAVAVEIS:
+                    self.ui.put(("grav_tecla", TECLAS_GRAVAVEIS[codigo], time.monotonic()))
+                    continue
+                if dev not in telas:
+                    continue
+                if codigo in ("ABS_MT_POSITION_X", "ABS_MT_POSITION_Y"):
+                    pos[dev][codigo[-1]] = int(valor, 16)
+                elif codigo == "ABS_MT_TRACKING_ID" and valor != "ffffffff":
+                    encostou.add(dev)
+                elif codigo == "SYN_REPORT" and dev in encostou:
+                    encostou.discard(dev)
+                    if None in pos[dev].values():
+                        self.ui.put(("status", "Não peguei a posição desse toque. Toque de novo.", True))
+                        continue
+                    # Posição na orientação natural da tela (em pé)...
+                    nx = round(pos[dev]["X"] * (larg - 1) / max(1, telas[dev]["X"]))
+                    ny = round(pos[dev]["Y"] * (alt - 1) / max(1, telas[dev]["Y"]))
+                    # ...girada para a orientação atual, que é a que o "input tap" usa.
+                    x, y = {0: (nx, ny), 1: (ny, larg - 1 - nx), 2: (larg - 1 - nx, alt - 1 - ny),
+                            3: (alt - 1 - ny, nx)}[rot[0]]
+                    self.ui.put(("grav_toque", x, y, time.monotonic()))
+        finally:
+            proc.kill()
+        if not parar.is_set():
+            parar.set()
+            self.ui.put(("grav_erro", "A conexão com o emulador caiu durante a gravação."))
+
+    # --- ações (rodam na thread do adb)
+
+    def colar(self, enter, atraso_s, resumo, passos=None):
+        self.parar.clear()
+        inicio = time.monotonic()
+        self.antes_do_texto(passos)  # esse tempo já conta para a área de transferência sincronizar
+        time.sleep(max(0, atraso_s - (time.monotonic() - inicio)))
+        self.tecla(KEYCODE_PASTE)
+        if enter:
+            time.sleep(0.2)
+            self.tecla(KEYCODE_ENTER)
+        self.depois_do_texto(passos)
+        self.ui.put(("enviado", resumo))
+
+    def digitar(self, texto, enter, resumo, passos=None):
+        self.parar.clear()
+        if not self.adbkb_ativo:
+            self.ativar_adbkeyboard()
+        self.antes_do_texto(passos)
+        b64 = base64.b64encode(texto.encode("utf-8")).decode("ascii")
+        self.shell("am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64)
+        if enter:
+            time.sleep(0.2)
+            self.tecla(KEYCODE_ENTER)
+        self.depois_do_texto(passos)
+        self.ui.put(("enviado", resumo))
+
+    def ativar_adbkeyboard(self):
+        pacotes = self.shell("pm", "list", "packages", "com.android.adbkeyboard")
+        if "com.android.adbkeyboard" not in pacotes:
+            self.ui.put(("voltar_colar",))
+            raise AdbErro("ADBKeyBoard não está instalado no emulador. "
+                          "Voltei para o modo Colar. Veja o README.")
+        atual = self.shell("settings", "get", "secure", "default_input_method").strip()
+        if atual and atual != "null" and atual != IME_ADBKB:
+            self.cfg["ime_anterior"] = atual
+            self.ui.put(("salvar",))
+        self.shell("ime", "enable", IME_ADBKB)
+        self.shell("ime", "set", IME_ADBKB)
+        self.adbkb_ativo = True
+
+    def ativar_digitar(self):
+        self.ativar_adbkeyboard()
+        self.avisar("Modo Digitar ativo (teclado ADBKeyBoard).")
+
+    def restaurar_teclado(self, timeout=15):
+        self.adbkb_ativo = False
+        anterior = self.cfg.get("ime_anterior")
+        if anterior:
+            self.shell("ime", "set", anterior, timeout=timeout)
+
+    # --- ligar o emulador do Android Studio
+
+    def _emuladores_adb(self):
+        """Emuladores que o adb vê, com o estado: {"emulator-5554": "device" ou "offline"}."""
+        saida = self._rodar(["devices"])
+        return dict(l.split("\t")[:2] for l in saida.splitlines()[1:] if l.startswith("emulator-") and "\t" in l)
+
+    def listar_avds(self):
+        """(caminho do emulator, [aparelhos virtuais criados no Android Studio])."""
+        emu = achar_emulador(self.cfg.get("emulador", ""), self.caminho)
+        if not emu:
+            raise AdbErro("Não achei o emulador do Android Studio. Instale pelo Android Studio "
+                          "(SDK Manager → Android Emulator) ou preencha \"emulador\" no textos.json.")
+        try:
+            r = subprocess.run([emu, "-list-avds"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=30,
+                               creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise AdbErro(f"Não consegui abrir o emulador: {e}")
+        # Versões novas também escrevem linhas "INFO | ..." aqui; nome de AVD não tem espaço nem "|".
+        return emu, [l.strip() for l in r.stdout.splitlines() if re.fullmatch(r"[\w.\-]+", l.strip())]
+
+    def buscar_avds(self):
+        try:
+            avds = self.listar_avds()[1]
+        except AdbErro:
+            avds = []
+        self.ui.put(("avds", avds))
+        self.buscar_apps()
+
+    def buscar_apps(self):
+        """Apps instalados no emulador (fora os do sistema), para o menu "Abrir ao ligar o emulador"."""
+        try:
+            saida = self.shell("pm", "list", "packages", "-3", timeout=10)
+        except AdbErro:
+            return  # emulador desligado: a lista vem quando ele ligar
+        self.ui.put(("apps", sorted((l[8:].strip() for l in saida.splitlines() if l.startswith("package:")),
+                                    key=lambda p: nome_app(p).lower())))
+
+    def abrir_app(self, pacote):
+        saida = self.shell("monkey", "-p", pacote, "-c", "android.intent.category.LAUNCHER", "1", timeout=20)
+        if "No activities found" in saida or "aborted" in saida.lower():
+            raise AdbErro(f"Não consegui abrir {nome_app(pacote)}. Ele está instalado no emulador?")
+
+    # --- limpar dados / desinstalar e reinstalar (botão ♻)
+
+    def instalado(self, pacote):
+        return f"package:{pacote}" in self.shell("pm", "list", "packages", pacote).split()
+
+    def limpar_dados(self, pacote):
+        self.shell("am", "force-stop", pacote)
+        saida = self.shell("pm", "clear", pacote, timeout=60)
+        if "Success" not in saida:
+            raise AdbErro(f"Não consegui limpar {nome_app(pacote)}: {saida.strip() or 'sem resposta'}")
+
+    def _densidade_aparelho(self):
+        saida = self.shell("wm", "density")
+        nums = re.findall(r"(\d+)", saida)
+        dpi = int(nums[-1]) if nums else 320
+        return next((nome for limite, nome in DENSIDADES if dpi <= limite), "xxxhdpi")
+
+    def instalar_arquivo(self, caminho):
+        serial = self._serial()
+        if not zipfile.is_zipfile(caminho):
+            raise AdbErro(f"{os.path.basename(caminho)} não é um instalador válido.")
+        with zipfile.ZipFile(caminho) as z:
+            nomes = z.namelist()
+            if "AndroidManifest.xml" in nomes:  # .apk comum (um arquivo só)
+                self._rodar(["-s", serial, "install", "-r", "-g", caminho], timeout=900)
+                return
+            abis = [a.strip().replace("-", "_") for a in self.shell("getprop", "ro.product.cpu.abilist").split(",")]
+            local = (self.shell("getprop", "persist.sys.locale").strip() or "pt-BR").split("-")[0].lower()
+            escolhidos = escolher_partes(nomes, abis, self._densidade_aparelho(), [local, "pt", "en"])
+            if not escolhidos:
+                raise AdbErro(f"{os.path.basename(caminho)} não tem APKs dentro.")
+            tmp = tempfile.mkdtemp(prefix="painel_apk_")
+            try:
+                arquivos = []
+                for n in escolhidos:
+                    destino = os.path.join(tmp, os.path.basename(n))
+                    with z.open(n) as orig, open(destino, "wb") as dest:
+                        shutil.copyfileobj(orig, dest, 1 << 20)
+                    arquivos.append(destino)
+                self._rodar(["-s", serial, "install-multiple", "-r", "-g", *arquivos], timeout=900)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def resetar_apps(self, pacotes, reinstalar):
+        """Limpa dados e cache; com reinstalar, também desinstala e instala de novo pelo instalador."""
+        feitos = []
+        try:
+            if reinstalar:  # confere os instaladores antes de apagar qualquer coisa
+                faltando = [nome_app(p) for p in pacotes if not achar_instalador(p)]
+                if faltando:
+                    raise AdbErro("Não achei o instalador de " + " e ".join(faltando) + ". Ponha o .apk/.xapk na "
+                                  "pasta apps (ao lado do painel) ou em Downloads.")
+            for pacote in pacotes:
+                nome = nome_app(pacote)
+                tem = self.instalado(pacote)
+                if tem:
+                    self.avisar(f"Limpando dados e cache do {nome}…")
+                    self.limpar_dados(pacote)
+                elif not reinstalar:
+                    self.avisar(f"{nome} não está instalado: nada para limpar.", erro=True)
+                    continue
+                if reinstalar:
+                    if tem:
+                        self.avisar(f"Desinstalando {nome}…")
+                        self._rodar(["-s", self._serial(), "uninstall", pacote], timeout=120)
+                    arquivo = achar_instalador(pacote)
+                    self.avisar(f"Instalando {nome} ({os.path.basename(arquivo)})… pode levar uns minutos.")
+                    self.instalar_arquivo(arquivo)
+                    if not self.instalado(pacote):
+                        raise AdbErro(f"Instalei {os.path.basename(arquivo)}, mas o {nome} não apareceu no emulador. "
+                                      "Esse arquivo é mesmo dele?")
+                feitos.append(nome)
+        finally:
+            self.ui.put(("apps_resetados", feitos, reinstalar))
+
+    # --- achar o campo certo na tela (assistente de conta)
+
+    def ler_tela(self):
+        """Elementos da tela do emulador (uiautomator), como dicts com x/y do centro."""
+        import xml.etree.ElementTree as ET
+        saida = ""
+        for _ in range(2):  # falha às vezes se a tela está animando
+            try:
+                # Uma chamada só (o XML vem direto, sem arquivo): ~0,9 s mais rápido que dump + cat.
+                saida = self._rodar(["-s", self._serial(), "exec-out", "uiautomator", "dump", "/dev/tty"],
+                                    timeout=20)
+                if "<?xml" not in saida:  # Android antigo: pelo arquivo
+                    self.shell("uiautomator", "dump", "/sdcard/painel_tela.xml", timeout=20)
+                    saida = self.shell("cat", "/sdcard/painel_tela.xml", timeout=10)
+                if "<?xml" in saida:
+                    break
+            except AdbErro:
+                time.sleep(0.5)
+        inicio = saida.find("<?xml")
+        if inicio < 0:
+            return []
+        try:
+            raiz = ET.fromstring(saida[inicio:saida.rfind(">") + 1])
+        except ET.ParseError:
+            return []
+        nos = []
+        for n in raiz.iter("node"):
+            nums = [int(x) for x in re.findall(r"-?\d+", n.get("bounds", ""))]
+            if len(nums) != 4 or nums[2] <= nums[0] or nums[3] <= nums[1]:
+                continue
+            d = dict(n.attrib)
+            d["x"], d["y"] = (nums[0] + nums[2]) // 2, (nums[1] + nums[3]) // 2
+            d["x1"], d["y1"], d["w"], d["h"] = nums[0], nums[1], nums[2] - nums[0], nums[3] - nums[1]
+            nos.append(d)
+        self.ultima_tela = saida[inicio:]
+        return nos
+
+    TIPOS_CAMPO = {"email": r"mail", "senha": r"senha|password|pass\b", "codigo": r"c[óo]digo|code|verif|otp",
+                   "bio": r"\bbio|sobre|about|descri", "telefone": r"phone|telefone|celular"}
+
+    @classmethod
+    def de_outro_tipo(cls, n, tipo):
+        """O campo diz que é de outra coisa (ex.: "Email address" quando se quer colar a senha)."""
+        if n.get("password") == "true":
+            return tipo != "senha"
+        desc = " ".join(n.get(k, "") for k in ("hint", "resource-id", "content-desc")).lower()
+        return any(re.search(p, desc) for k, p in cls.TIPOS_CAMPO.items() if k != tipo)
+
+    @classmethod
+    def achar_campo(cls, nos, tipo):
+        """O campo de texto da tela que serve para o tipo (email, senha, codigo, bio), ou None."""
+        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+        if not campos:
+            return None
+        todas = cls.TIPOS_CAMPO
+
+        def descreve(n):
+            return " ".join(n.get(k, "") for k in ("hint", "text", "resource-id", "content-desc")).lower()
+
+        def de_outro_tipo(n):
+            return cls.de_outro_tipo(n, tipo)
+        senhas = [n for n in campos if n.get("password") == "true"]
+        if tipo == "senha" and senhas:
+            return senhas[0]
+        certos = [n for n in campos if re.search(todas[tipo], descreve(n))]
+        if certos:
+            return certos[0]
+        outros = [n for n in campos if not de_outro_tipo(n)]
+        if tipo == "codigo" and outros:  # código em quadradinhos: o primeiro (mais acima e à esquerda)
+            return min(outros, key=lambda n: (n["y"], n["x"]))
+        if len(outros) == 1:
+            return outros[0]
+        focado = [n for n in outros if n.get("focused") == "true"]
+        return focado[0] if focado else None
+
+    def texto_no_campo(self, tipo, texto):
+        time.sleep(0.4)
+        campo = self.achar_campo(self.ler_tela(), tipo)
+        return bool(campo) and texto.strip()[:20] in (campo.get("text") or "")
+
+    BOTOES_AVANCAR = ("continue", "continuar", "next", "avançar", "avancar", "próximo", "proximo", "seguinte",
+                      "save", "salvar")
+
+    def tocar_avancar(self):
+        """Toca no botão Continue/Next/Avançar da tela. Devolve o texto do botão ou ""."""
+        for n in self.ler_tela():
+            texto = (n.get("text") or n.get("content-desc") or "").strip()
+            if texto.lower() in self.BOTOES_AVANCAR and n.get("enabled") != "false":
+                self.shell("input", "touchscreen", "tap", str(n["x"]), str(n["y"]))
+                return texto
+        return ""
+
+    def preencher(self, tipo, texto, atraso_s, resumo, avancar):
+        """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
+        self.parar.clear()
+        nos = self.ler_tela()
+        campo = self.achar_campo(nos, tipo)
+        if not campo and any(n.get("focused") == "true" and "EditText" in n.get("class", "")
+                             and self.de_outro_tipo(n, tipo) for n in nos):
+            self.ui.put(("campo_errado", tipo))  # ex.: a senha iria parar no campo de e-mail
+            return
+        if campo:
+            self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+            time.sleep(0.4)
+            atual, dica = campo.get("text", ""), campo.get("hint", "")
+            if atual and atual != dica:  # já tinha algo escrito: apaga tudo antes
+                self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+                self.tecla(67)  # Delete
+        if re.fullmatch(r"[A-Za-z0-9@._+-]+", texto):
+            # E-mail, senha e código: digita direto. A área de transferência do PC nem sempre chega ao emulador.
+            self.shell("input", "text", texto)
+            self.ui.put(("enviado", resumo))
+        elif self.cfg["modo"] == "digitar":
+            self.digitar(texto, False, resumo)
+        else:
+            self.colar(False, atraso_s, resumo)
+            if campo and not self.texto_no_campo(tipo, texto):  # não entrou: tenta colar mais uma vez
+                time.sleep(1.0)
+                self.tecla(KEYCODE_PASTE)
+                if not self.texto_no_campo(tipo, texto):
+                    self.ui.put(("campo_vazio", tipo))
+                    return
+        botao = ""
+        if avancar:
+            time.sleep(0.8)
+            botao = self.tocar_avancar()
+        self.ui.put(("campo", tipo, bool(campo), botao))
+
+    # --- data de nascimento (roleta de dia / mês / ano do cadastro)
+
+    MESES = ("jan", ("feb", "fev"), "mar", ("apr", "abr"), ("may", "mai"), "jun", "jul", ("aug", "ago"),
+             ("sep", "set"), ("oct", "out"), "nov", ("dec", "dez"))
+
+    @classmethod
+    def _valor_roleta(cls, texto):
+        """("ano"|"mes"|"num", valor) de um item da roleta, ou None."""
+        s = texto.strip().lower().rstrip(".")
+        if re.fullmatch(r"(19|20)\d\d", s):
+            return "ano", int(s)
+        if re.fullmatch(r"\d{1,2}", s) and 1 <= int(s) <= 31:
+            return "num", int(s)
+        for i, m in enumerate(cls.MESES, 1):
+            if any(s.startswith(x) for x in (m if isinstance(m, tuple) else (m,))) and s.isalpha():
+                return "mes", i
+        return None
+
+    def _colunas_roleta(self, nos, xs=None, mes_primeiro=False):
+        """Colunas da roleta: {"ano"|"mes"|"dia": {"x", "itens": [(y, valor)], "passo", "centro"}}.
+        xs={"dia": x, ...}: usa as posições já descobertas (o tipo de cada coluna não muda ao girar)."""
+        alt = max((n["y1"] + n["h"] for n in nos), default=0)
+        itens = []
+        for n in nos:
+            v = self._valor_roleta(n.get("text") or n.get("content-desc") or "")
+            if v and n["y"] > alt * 0.3:  # a roleta fica na parte de baixo da tela
+                itens.append((n["x"], n["y"], v))
+        grupos = []  # junta por coluna (mesmo x, com folga)
+        for x, y, v in sorted(itens):
+            if grupos and abs(grupos[-1]["x"] - x) < 40:
+                grupos[-1]["itens"].append((y, v))
+            else:
+                grupos.append({"x": x, "itens": [(y, v)]})
+        cols = {}
+        for g in grupos:
+            if len(g["itens"]) < 2:
+                continue
+            g["itens"].sort()
+            tipos = {v[0] for _, v in g["itens"]}
+            tipo = "ano" if tipos == {"ano"} else "mes" if "mes" in tipos else "num" if tipos == {"num"} else None
+            if not tipo:
+                continue
+            ys = [y for y, _ in g["itens"]]
+            difs = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
+            g["passo"] = difs[len(difs) // 2] if difs else 0
+            g["centro"] = (ys[0] + ys[-1]) / 2
+            g["itens"] = [(y, v[1]) for y, v in g["itens"]]
+            g["tipo"] = tipo
+            if g["passo"] > 5:
+                cols.setdefault(tipo, []).append(g)
+        todas = [g for gs in cols.values() for g in gs]
+        if todas:  # as colunas dividem a mesma linha do meio; a mais cheia dá o meio certo
+            centro = max(todas, key=lambda g: len(g["itens"]))["centro"]
+            for g in todas:
+                g["centro"] = centro
+        if xs:
+            return {k: min(todas, key=lambda g: abs(g["x"] - x)) for k, x in xs.items()
+                    if todas and min(abs(g["x"] - x) for g in todas) < 60}
+        out = {}
+        if cols.get("ano"):
+            out["ano"] = cols["ano"][0]
+        if cols.get("mes"):
+            out["mes"] = cols["mes"][0]
+        nums = sorted(cols.get("num", []), key=lambda g: g["x"])
+        if "mes" not in out and len(nums) >= 2:  # mês em número
+            dias = [g for g in nums if max(v for _, v in g["itens"]) > 12]  # passou de 12: é o dia
+            if len(dias) == 1:
+                out["dia"] = dias[0]
+                out["mes"] = next(g for g in nums if g is not dias[0])
+            else:  # não dá para saber pelos números: vale a ordem do idioma (dia/mês ou mês/dia)
+                out["mes"], out["dia"] = (nums[0], nums[1]) if mes_primeiro else (nums[1], nums[0])
+        elif nums:
+            out["dia"] = nums[0]
+        return out
+
+    def _girar_coluna(self, chave, alvo, x, tentativas=12):
+        """Gira a coluna da roleta que fica em `x` até o valor do meio ser `alvo`."""
+        for _ in range(tentativas):
+            nos = self.ler_tela()
+            col = self._colunas_roleta(nos, {chave: x}).get(chave)
+            if not col:
+                return False
+            alt = max((n["y1"] + n["h"] for n in nos), default=2000)
+            y_meio, atual = min(col["itens"], key=lambda it: abs(it[0] - col["centro"]))
+            if atual == alvo:
+                return True
+            ys = [y for y, _ in col["itens"]]
+            sobe = col["itens"][-1][1] > col["itens"][0][1]  # valores crescem para baixo?
+            linhas = (alvo - atual) if sobe else (atual - alvo)
+            # Começa na borda da roleta e arrasta (pode passar da roleta: o dedo continua arrastando).
+            # Para cima traz os itens de baixo para o meio; para baixo, os de cima.
+            if linhas > 0:
+                y0 = ys[-1]
+                k = min(linhas, max(1, (y0 - 60) // col["passo"]), 12)
+                y1 = y0 - k * col["passo"]
+            else:
+                y0 = ys[0]
+                k = min(-linhas, max(1, (alt - 60 - y0) // col["passo"]), 12)
+                y1 = y0 + k * col["passo"]
+            self.shell("input", "touchscreen", "swipe", str(col["x"]), str(int(y0)), str(col["x"]), str(int(y1)),
+                       str(300 + 150 * k))  # devagar: sem embalo, para parar no lugar certo
+            time.sleep(0.6)
+        return False
+
+    def por_data(self, dia, mes, ano, avancar):
+        """Põe a data de nascimento: gira a roleta (dia/mês/ano) ou digita num campo de data.
+        Manda ("data", ok, detalhe)."""
+        try:
+            nos = self.ler_tela()
+            try:
+                local = self.shell("getprop", "persist.sys.locale").strip() or \
+                    self.shell("getprop", "ro.product.locale").strip()
+            except AdbErro:
+                local = ""
+            cols = self._colunas_roleta(nos, mes_primeiro=local.replace("_", "-").lower() == "en-us")
+            if cols:
+                xs = {k: g["x"] for k, g in cols.items()}
+                faltou = [nome for chave, alvo, nome in (("ano", ano, "ano"), ("mes", mes, "mês"), ("dia", dia, "dia"))
+                          if chave in cols and not self._girar_coluna(chave, alvo, xs[chave])]
+                faltou += [nome for chave, nome in (("ano", "ano"), ("mes", "mês"), ("dia", "dia")) if chave not in cols]
+                if faltou:
+                    return self.ui.put(("data", False, "não consegui acertar " + ", ".join(faltou)))
+            else:
+                campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+                campo = next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
+                              " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
+                             campos[0] if len(campos) == 1 else None)
+                if not campo:
+                    return self.ui.put(("data", False, "não achei a roleta nem o campo de data na tela"))
+                self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+                time.sleep(0.4)
+                self.shell("input", "text", f"{dia:02d}{mes:02d}{ano}")
+            botao = ""
+            if avancar:
+                time.sleep(0.8)
+                botao = self.tocar_avancar()
+            self.ui.put(("data", True, botao))
+        except AdbErro as e:
+            self.ui.put(("data", False, str(e)))
+
+    def enviar_foto(self, caminho):
+        """Copia a foto para a galeria do emulador (Pictures/Perfil), como a mais nova de todas."""
+        serial = self._serial()
+        ext = os.path.splitext(caminho)[1].lower() or ".jpg"
+        destino = f"{PASTA_FOTOS_ANDROID}/perfil_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+        self._rodar(["-s", serial, "shell", "mkdir", "-p", PASTA_FOTOS_ANDROID])
+        self._rodar(["-s", serial, "push", caminho, destino], timeout=60)
+        self._rodar(["-s", serial, "shell", "touch", destino])  # data de agora: aparece primeiro na galeria
+        try:  # avisa a galeria que tem foto nova
+            self._rodar(["-s", serial, "shell", "am", "broadcast", "-a",
+                         "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + destino])
+        except AdbErro:
+            pass
+        self.ui.put(("foto_enviada", os.path.basename(caminho)))
+
+    def curtir(self):
+        """Toque duplo no meio do vídeo do TikTok ou do TikTok Studio (só curte, nunca tira a curtida)."""
+        foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
+        if self.TIKTOK not in foco and TIKTOK_STUDIO not in foco:
+            raise AdbErro("Abra o TikTok Studio (ou o TikTok) num vídeo para curtir.")
+        if re.search(r"(?i)signup|login", foco):
+            raise AdbErro("Entre numa conta do TikTok Studio antes de curtir.")
+        if not getattr(self, "_tam", None):
+            self._tam = self._tamanho()
+        x, y = self._tam[0] // 2, int(self._tam[1] * 0.45)
+        # cmd input roda dentro do Android: os dois toques saem a ~75 ms um do outro (toque duplo)
+        self.shell(f"cmd input tap {x} {y}; cmd input tap {x} {y}")
+        self.ui.put(("curtido",))
+
+    # --- bio e foto direto no perfil do TikTok (navega pelos botões da tela)
+
+    TIKTOK = "com.zhiliaoapp.musically"
+    ROTULOS = {
+        "perfil": ("Profile", "Perfil", "Me", "Eu"),
+        "editar": ("Edit profile", "Editar perfil", "Set up profile", "Configurar perfil"),
+        "bio": ("Bio", "Add a bio", "Add bio", "Adicionar bio", "Adicionar biografia", "Biografia"),
+        "salvar": ("Save", "Salvar", "Done", "Concluído", "Concluir", "Confirm", "Confirmar"),
+        "trocar_foto": ("Change photo", "Alterar foto", "Trocar foto", "Mudar foto", "Change profile photo",
+                        "Alterar foto de perfil"),
+        "galeria": ("Select from gallery", "Choose from library", "Choose from gallery", "Upload photo",
+                    "Select from album", "Select photo", "Selecionar da galeria", "Escolher da galeria",
+                    "Escolher da biblioteca", "Carregar foto", "Galeria", "Gallery"),
+        "confirmar_foto": ("Save", "Confirm", "Next", "Done", "Use photo", "Salvar", "Confirmar", "Avançar",
+                           "Próximo", "Concluir", "Usar foto"),
+        # janelas que aparecem no caminho: permissões e avisos
+        "avisos": ("Allow", "Allow all", "While using the app", "Only this time", "Permitir", "Permitir tudo",
+                   "Durante o uso do app", "Só esta vez", "Not now", "Agora não", "Skip", "Pular", "Got it",
+                   "Entendi", "Maybe later", "Mais tarde"),
+    }
+
+    @staticmethod
+    def _rotulo_de(n):
+        return (n.get("text") or n.get("content-desc") or "").strip()
+
+    def _achar_rotulo(self, nos, chave, so_embaixo=False):
+        altura = max((n["y1"] + n["h"] for n in nos), default=1)
+        rotulos = [r.lower() for r in self.ROTULOS[chave]]
+        achados = []
+        for n in nos:
+            r = self._rotulo_de(n).lower()
+            if not r or (so_embaixo and n["y"] < altura * 0.85):
+                continue
+            if r in rotulos:
+                achados.append((rotulos.index(r), n))
+        return min(achados, key=lambda x: x[0])[1] if achados else None
+
+    def esperar_tocar(self, chave, segundos=10, so_embaixo=False):
+        """Espera aparecer um botão do tipo `chave` e toca nele. Fecha avisos no caminho."""
+        fim = time.monotonic() + segundos
+        while time.monotonic() < fim and not self.parar.is_set():
+            nos = self.ler_tela()
+            n = self._achar_rotulo(nos, chave, so_embaixo)
+            if n:
+                self.shell("input", "touchscreen", "tap", str(n["x"]), str(n["y"]))
+                time.sleep(1.2)
+                return True
+            aviso = self._achar_rotulo(nos, "avisos") if chave != "avisos" else None
+            if aviso:
+                self.shell("input", "touchscreen", "tap", str(aviso["x"]), str(aviso["y"]))
+            time.sleep(1.0)
+        return False
+
+    def _falhou_perfil(self, tipo, o_que):
+        """Guarda a tela onde travou (para ajustar depois) e avisa."""
+        try:
+            with open(os.path.join(PASTA, "tela_travou.xml"), "w", encoding="utf-8") as f:
+                f.write(getattr(self, "ultima_tela", ""))
+        except OSError:
+            pass
+        textos = [self._rotulo_de(n) for n in self.ler_tela()]
+        registrar(f"perfil ({tipo}): não achei {o_que}. Na tela: {', '.join(t for t in textos if t)[:600]}")
+        self.ui.put(("perfil", tipo, False, f"não achei \"{o_que}\""))
+
+    def abrir_editar_perfil(self, tipo):
+        foco = self.shell("dumpsys", "window", timeout=10)
+        if self.TIKTOK not in (re.search(r"mCurrentFocus=.*", foco) or [""])[0]:
+            self.abrir_app(self.TIKTOK)
+            time.sleep(4)
+        if self._achar_rotulo(self.ler_tela(), "editar"):
+            return self.esperar_tocar("editar", 3)
+        if not self.esperar_tocar("perfil", 7, so_embaixo=True):
+            self._falhou_perfil(tipo, "Perfil (barra de baixo)")
+            return False
+        if not self.esperar_tocar("editar", 12):
+            self._falhou_perfil(tipo, "Editar perfil")
+            return False
+        return True
+
+    def perfil_bio(self, texto, atraso_s):
+        """Perfil → Editar perfil → Bio → escreve → Salvar. O texto já deve estar copiado no PC."""
+        self.parar.clear()
+        if not self.abrir_editar_perfil("bio"):
+            return
+        if not self.esperar_tocar("bio", 10):
+            return self._falhou_perfil("bio", "Bio")
+        time.sleep(1)
+        nos = self.ler_tela()
+        campo = self.achar_campo(nos, "bio") or next((n for n in nos if "EditText" in n.get("class", "")), None)
+        if not campo:
+            return self._falhou_perfil("bio", "o campo da bio")
+        self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+        time.sleep(0.4)
+        self.shell("input", "keycombination", "113", "29")
+        self.tecla(67)
+        self.colar(False, atraso_s, "bio")
+        if not self.texto_no_campo("bio", texto):
+            time.sleep(1.0)
+            self.tecla(KEYCODE_PASTE)
+            if not self.texto_no_campo("bio", texto):
+                return self.ui.put(("perfil", "bio", False, "o texto não chegou ao emulador"))
+        if not self.esperar_tocar("salvar", 8):
+            return self._falhou_perfil("bio", "Salvar")
+        self.ui.put(("perfil", "bio", True, ""))
+
+    @staticmethod
+    def _primeira_foto(nos):
+        """A primeira miniatura da grade da galeria (em cima à esquerda)."""
+        largura = max((n["x1"] + n["w"] for n in nos), default=1)
+        altura = max((n["y1"] + n["h"] for n in nos), default=1)
+        celulas = [n for n in nos if largura * 0.15 <= n["w"] <= largura * 0.5 and abs(n["w"] - n["h"]) <= n["w"] * 0.25
+                   and altura * 0.1 < n["y1"] < altura * 0.85 and not n.get("text")
+                   and (n.get("clickable") == "true" or "Image" in n.get("class", ""))]
+        return min(celulas, key=lambda n: (n["y1"] // 20, n["x1"])) if celulas else None
+
+    def perfil_foto(self, caminho):
+        """Manda a foto à galeria e troca a foto do perfil por ela (a mais nova da galeria)."""
+        self.parar.clear()
+        self.enviar_foto(caminho)
+        time.sleep(1)
+        if not self.abrir_editar_perfil("foto"):
+            return
+        if not self.esperar_tocar("trocar_foto", 10):
+            return self._falhou_perfil("foto", "Trocar foto")
+        if not self.esperar_tocar("galeria", 10):
+            return self._falhou_perfil("foto", "Escolher da galeria")
+        foto, fim = None, time.monotonic() + 12
+        while not foto and time.monotonic() < fim:
+            time.sleep(1.5)
+            nos = self.ler_tela()
+            aviso = self._achar_rotulo(nos, "avisos")
+            if aviso:  # pedido de permissão para ver as fotos
+                self.shell("input", "touchscreen", "tap", str(aviso["x"]), str(aviso["y"]))
+                continue
+            foto = self._primeira_foto(nos)
+        if not foto:
+            return self._falhou_perfil("foto", "a primeira foto da galeria")
+        self.shell("input", "touchscreen", "tap", str(foto["x"]), str(foto["y"]))
+        time.sleep(2)
+        if not self.esperar_tocar("confirmar_foto", 10):  # tela de recorte
+            return self._falhou_perfil("foto", "Salvar/Confirmar da foto")
+        self.esperar_tocar("confirmar_foto", 4)  # às vezes tem uma segunda confirmação
+        self.ui.put(("perfil", "foto", True, ""))
+
+    def ligar_emulador(self, avd=None):
+        self.ui.put(("emulador", "ligando", ""))
+        try:
+            self._ligar_emulador(avd)
+        except AdbErro as e:
+            self.ui.put(("emulador", "falhou", str(e)))
+
+    # --- reinstalar o emulador do zero (apaga o aparelho virtual e liga com wipe data + cold boot)
+
+    @staticmethod
+    def pasta_avd(avd):
+        """Pasta <avd>.avd do aparelho virtual, ou None."""
+        homes = [os.environ.get("ANDROID_AVD_HOME", "")]
+        if os.environ.get("ANDROID_USER_HOME"):
+            homes.append(os.path.join(os.environ["ANDROID_USER_HOME"], "avd"))
+        if os.environ.get("ANDROID_SDK_HOME"):
+            homes.append(os.path.join(os.environ["ANDROID_SDK_HOME"], ".android", "avd"))
+        homes.append(os.path.expanduser(os.path.join("~", ".android", "avd")))
+        for h in filter(None, homes):
+            ini = os.path.join(h, avd + ".ini")
+            if os.path.isfile(ini):
+                try:
+                    with open(ini, encoding="utf-8", errors="replace") as f:
+                        for linha in f:
+                            chave, _, valor = linha.partition("=")
+                            if chave.strip() == "path" and os.path.isdir(valor.strip()):
+                                return valor.strip()
+                except OSError:
+                    pass
+            pasta = os.path.join(h, avd + ".avd")
+            if os.path.isdir(pasta):
+                return pasta
+        return None
+
+    def desligar_emuladores(self, espera=40):
+        """Fecha todos os emuladores (adb emu kill; se não fecharem, mata o processo)."""
+        try:
+            ligados = self._emuladores_adb()
+        except AdbErro:
+            ligados = {}
+        for s in ligados:
+            try:
+                self._rodar(["-s", s, "emu", "kill"], timeout=10)
+            except AdbErro:
+                pass
+        fim = time.monotonic() + espera
+        while ligados and time.monotonic() < fim:
+            time.sleep(1.5)
+            try:
+                ligados = self._emuladores_adb()
+            except AdbErro:
+                break
+        if WINDOWS:  # garante que nenhum processo do emulador segura os arquivos do aparelho
+            for exe in ("qemu-system-x86_64.exe", "qemu-system-x86_64-headless.exe",
+                        "qemu-system-aarch64.exe", "emulator.exe"):
+                subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            time.sleep(2)
+
+    def reinstalar_emulador(self, avd=None):
+        self.ui.put(("emulador", "ligando", ""))
+        try:
+            emu, avds = self.listar_avds()
+            self.ui.put(("avds", avds))
+            if not avds:
+                raise AdbErro("Nenhum aparelho virtual criado. Crie um no Android Studio (Device Manager).")
+            avd = next((a for a in (avd, self.cfg.get("avd")) if a in avds), avds[0])
+            pasta = self.pasta_avd(avd)
+            if not pasta:
+                raise AdbErro(f"Não achei a pasta do aparelho virtual {avd} (.android\\avd).")
+            config = os.path.join(pasta, "config.ini")
+            try:
+                with open(config, "rb") as f:
+                    conteudo = f.read()
+            except OSError as e:
+                raise AdbErro(f"Não consegui ler o config.ini de {avd}: {e}")
+
+            self.avisar("Desligando o emulador…")
+            self.desligar_emuladores()
+
+            # "Desinstala": tira a pasta inteira do aparelho (dados, snapshots, sdcard, cache)...
+            self.avisar(f"Apagando o aparelho virtual {avd}…")
+            velha = f"{pasta}.apagando-{int(time.time())}"
+            fim = time.monotonic() + 30
+            while True:
+                try:
+                    os.rename(pasta, velha)
+                    break
+                except OSError as e:
+                    if time.monotonic() > fim:
+                        raise AdbErro(f"Não consegui apagar o aparelho (arquivo em uso?): {e}. "
+                                      "Feche o emulador e o Android Studio e tente de novo.")
+                    time.sleep(2)
+            # ...e "reinstala": pasta nova só com a configuração do aparelho.
+            try:
+                os.makedirs(pasta)
+                with open(config, "wb") as f:
+                    f.write(conteudo)
+            except OSError as e:
+                try:  # devolve o aparelho antigo para não ficar sem nenhum
+                    shutil.rmtree(pasta, ignore_errors=True)
+                    os.rename(velha, pasta)
+                except OSError:
+                    pass
+                raise AdbErro(f"Não consegui recriar o aparelho virtual: {e}")
+            shutil.rmtree(velha, ignore_errors=True)
+            if os.path.exists(velha):
+                registrar(f"reinstalar emulador: sobrou a pasta antiga {velha}")
+            registrar(f"emulador {avd} reinstalado do zero")
+            if avd in self.cfg.get("leve_android", []):  # aparelho zerado: deixa leve de novo
+                self.cfg["leve_android"].remove(avd)
+
+            self.adbkb_ativo = False
+            self._ligar_emulador(avd, ["-wipe-data", "-no-snapshot-load"], limite_s=480,
+                                 aviso=f"Ligando {avd} do zero (wipe data + cold boot)… "
+                                       "o primeiro boot pode levar alguns minutos.")
+        except AdbErro as e:
+            self.ui.put(("emulador", "falhou", str(e)))
+
+    def _config_leve(self, avd):
+        """Deixa o config.ini do aparelho leve (CONFIG_LEVE + RAM/núcleos/GPU do textos.json)."""
+        if not self.cfg.get("emulador_leve", True):
+            return
+        pasta = self.pasta_avd(avd)
+        if not pasta or not os.path.isfile(os.path.join(pasta, "config.ini")):
+            return
+        valores = dict(CONFIG_LEVE)
+        if int(self.cfg.get("ram_emulador_mb") or 0) > 0:
+            valores["hw.ramSize"] = str(int(self.cfg["ram_emulador_mb"]))
+        if int(self.cfg.get("nucleos_emulador") or 0) > 0:
+            valores["hw.cpu.ncore"] = str(int(self.cfg["nucleos_emulador"]))
+        if self.cfg.get("gpu_emulador"):
+            valores["hw.gpu.mode"] = str(self.cfg["gpu_emulador"])
+        try:
+            if ajustar_config_ini(os.path.join(pasta, "config.ini"), valores):
+                registrar(f"emulador {avd}: config.ini deixado leve")
+        except OSError as e:
+            registrar(f"emulador {avd}: não consegui deixar o config.ini leve ({e})")
+
+    def _android_leve(self, avd, serial):
+        """Uma vez por aparelho: desliga as animações e desativa os apps pesados do Google."""
+        if not self.cfg.get("emulador_leve", True) or avd in self.cfg.setdefault("leve_android", []):
+            return
+        self.avisar("Deixando o emulador leve (só desta vez)…")
+        for chave in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            try:
+                self._rodar(["-s", serial, "shell", "settings", "put", "global", chave, "0"])
+            except AdbErro:
+                pass
+        for pacote in APPS_PESADOS:
+            try:
+                self._rodar(["-s", serial, "shell", "pm", "disable-user", "--user", "0", pacote], timeout=20)
+            except AdbErro:
+                pass  # app não existe nesta imagem
+        self.cfg["leve_android"].append(avd)
+        self.ui.put(("salvar",))
+        registrar(f"emulador {avd}: animações desligadas e apps pesados desativados")
+
+    def _ligar_emulador(self, avd, extra_args=(), limite_s=240, aviso=None):
+        try:
+            ligados = self._emuladores_adb()
+        except AdbErro:
+            ligados = {}
+        if ligados:
+            self.ui.put(("emulador", "pronto", "O emulador já está ligado."))
+            return
+        emu, avds = self.listar_avds()
+        self.ui.put(("avds", avds))
+        if not avds:
+            raise AdbErro("Nenhum aparelho virtual criado. Crie um no Android Studio (Device Manager).")
+        avd = next((a for a in (avd, self.cfg.get("avd")) if a in avds), avds[0])
+        self.avisar(aviso or f"Ligando o emulador ({avd})… pode levar até 1 minuto.")
+        self._serial_guardado = (None, 0.0)
+        self._config_leve(avd)
+        if WINDOWS:  # continua aberto se o painel fechar. Console escondido (não DETACHED_PROCESS):
+            # sem console, o crashpad_handler do emulador abre uma janela preta de console.
+            extra = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        else:
+            extra = {"start_new_session": True}
+        try:
+            hw = []  # RAM e núcleos do emulador (textos.json); 0 = usa o config.ini do aparelho
+            if int(self.cfg.get("ram_emulador_mb") or 0) > 0:
+                hw += ["-memory", str(int(self.cfg["ram_emulador_mb"]))]
+            if int(self.cfg.get("nucleos_emulador") or 0) > 0:
+                hw += ["-cores", str(int(self.cfg["nucleos_emulador"]))]
+            if self.cfg.get("gpu_emulador"):
+                hw += ["-gpu", str(self.cfg["gpu_emulador"])]
+            if self.cfg.get("emulador_leve", True):
+                hw.append("-no-boot-anim")  # pula a animação do logo: liga mais rápido
+            proc = subprocess.Popen([emu, "-avd", avd, *hw, *extra_args], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **extra)
+        except OSError as e:
+            raise AdbErro(f"Não consegui abrir o emulador: {e}")
+        if self.cfg.get("avd") != avd:
+            self.cfg["avd"] = avd
+            self.ui.put(("salvar",))
+        limite = time.monotonic() + limite_s
+        while time.monotonic() < limite:
+            if proc.poll() not in (None, 0):
+                raise AdbErro("O emulador fechou logo ao abrir. Tente abrir pelo Android Studio para ver o erro.")
+            time.sleep(2)
+            try:
+                prontos = [s for s, estado in self._emuladores_adb().items() if estado == "device"]
+                if prontos and self._rodar(["-s", prontos[0], "shell", "getprop", "sys.boot_completed"],
+                                           timeout=10).strip() == "1":
+                    self.adbkb_ativo = False  # aparelho novo: confere o teclado de novo no modo Digitar
+                    self._android_leve(avd, prontos[0])
+                    texto = "Emulador ligado. Toque na caixa de texto do jogo e clique numa mensagem."
+                    app = self.cfg.get("app_ao_ligar")
+                    if app:
+                        tentar = [app] + ([self.TIKTOK] if app == TIKTOK_STUDIO else [])
+                        for i, pacote in enumerate(tentar):
+                            try:
+                                self.abrir_app(pacote)
+                                texto = f"Emulador ligado e {nome_app(pacote)} aberto."
+                                break
+                            except AdbErro as e:
+                                if i == len(tentar) - 1:
+                                    texto = f"Emulador ligado. {e}"
+                    self.ui.put(("emulador", "pronto", texto))
+                    self.buscar_apps()
+                    return
+            except AdbErro:
+                pass  # ainda ligando
+        raise AdbErro("O emulador demorou demais para ligar. Veja se a janela dele abriu.")
+
+    # --- proxy (IP) do emulador: settings global http_proxy
+
+    def proxy_no_emulador(self):
+        atual = self.shell("settings", "get", "global", "http_proxy").strip()
+        return "" if atual in ("", "null", ":0") else atual
+
+    def _aplicar_proxy(self, proxy):
+        self.shell("settings", "put", "global", "http_proxy", proxy)
+        if self.proxy_no_emulador() != proxy:
+            raise AdbErro("O emulador não aceitou o proxy.")
+
+    def trocar_proxy(self, salvos, atual="", aleatorio=False, renovar=False, baixar=False):
+        """Roda numa thread própria. Testa os proxies salvos (a partir do seguinte ao atual);
+        se nenhum funcionar, busca novos no proxies_lista.txt e, se ainda faltar, baixa da internet.
+        baixar=True: baixa as listas grátis primeiro. Manda ("proxy", "ok", proxy, ip, lista)
+        ou ("proxy", "falhou", msg)."""
+        try:
+            self._serial()  # confere o emulador antes de perder tempo testando
+            excluir = set(salvos) | {atual}
+            if baixar:
+                novos = self._baixar_e_testar(excluir)
+                if not novos:
+                    raise AdbErro("Baixei as listas, mas nenhum proxy grátis funcionou agora. "
+                                  "Tente de novo daqui a pouco.")
+                p, ip = novos[0]
+                self._aplicar_proxy(p)
+                return self.ui.put(("proxy", "ok", p, ip, [x for x, _ in novos]))
+            vivos = [] if renovar else list(salvos)
+            ordem = list(vivos)
+            if aleatorio:
+                secrets.SystemRandom().shuffle(ordem)
+            elif atual in ordem:
+                i = ordem.index(atual) + 1
+                ordem = ordem[i:] + ordem[:i]
+            if len(ordem) > 1 and ordem[0] == atual:
+                ordem.append(ordem.pop(0))  # sorteio: tenta trocar de verdade
+            for p in ordem:
+                self.avisar(f"Testando o proxy {p}…")
+                ip = ip_pelo_proxy(p)
+                if ip:
+                    self._aplicar_proxy(p)
+                    return self.ui.put(("proxy", "ok", p, ip, vivos))
+                vivos.remove(p)  # morreu: sai da lista
+            try:
+                novos = self.buscar_proxies(excluir=excluir)
+            except AdbErro:
+                novos = []  # arquivo sem proxies: baixa da internet
+            if not novos:
+                self.avisar(f"Nenhum proxy do {ARQ_PROXIES} funcionou. Baixando novos da internet…")
+                novos = self._baixar_e_testar(excluir)
+            if not novos:
+                raise AdbErro("Nenhum proxy funcionou agora, nem os baixados da internet. "
+                              "Tente de novo daqui a pouco.")
+            p, ip = novos[0]
+            self._aplicar_proxy(p)
+            self.ui.put(("proxy", "ok", p, ip, [x for x, _ in novos]))
+        except AdbErro as e:
+            self.ui.put(("proxy", "falhou", str(e)))
+        except Exception as e:
+            registrar("ERRO ao trocar o proxy", sys.exc_info())
+            self.ui.put(("proxy", "falhou", f"Erro inesperado: {e} (detalhes em erros.log)"))
+
+    def _baixar_e_testar(self, excluir):
+        """Baixa as listas grátis, junta no proxies_lista.txt e testa os baixados."""
+        baixados = baixar_proxies_gratis(self.avisar)
+        if not baixados:
+            raise AdbErro("Não consegui baixar nenhuma lista de proxies. A internet do PC está funcionando?")
+        try:
+            entraram = juntar_no_arquivo(baixados)
+            self.avisar(f"Baixei {len(baixados)} proxies ({entraram} novos no {ARQ_PROXIES}). Testando…")
+        except OSError as e:
+            registrar(f"proxy: não consegui gravar o {ARQ_PROXIES}: {e}")
+        return self.buscar_proxies(excluir=excluir, candidatos=baixados)
+
+    def buscar_proxies(self, excluir=(), quantos=10, max_testes=400, candidatos=None):
+        """Testa proxies HTTP (do proxies_lista.txt, ou `candidatos`) pelo PC e devolve [(proxy, ip)]
+        dos que funcionam."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        if candidatos is None:
+            lista, caminho = ler_lista_proxies()
+            if caminho is None:
+                raise AdbErro(f"Não achei o {ARQ_PROXIES} (ponha ao lado do painel, um proxy ip:porta por linha).")
+        else:
+            lista = list(candidatos)
+        lista = [p for p in lista if p not in excluir]
+        if not lista:
+            raise AdbErro(f"Não há proxies HTTP novos para testar (o Android só aceita proxy HTTP).")
+        secrets.SystemRandom().shuffle(lista)
+        lista = lista[:max_testes]
+        meu_ip_real()  # consulta uma vez antes, sem proxy
+        self.avisar(f"Procurando proxies que funcionam ({len(lista)} da lista)… pode levar até 1 minuto.")
+        bons = []
+        ex = ThreadPoolExecutor(max_workers=60)
+        try:
+            futs = {ex.submit(ip_pelo_proxy, p): p for p in lista}
+            for f in as_completed(futs):
+                ip = f.result()
+                if ip:
+                    bons.append((futs[f], ip))
+                    self.avisar(f"Achei {len(bons)} proxy(s) que funcionam…")
+                    if len(bons) >= quantos:
+                        break
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        return bons
+
+    def remover_proxy(self):
+        self.shell("settings", "put", "global", "http_proxy", ":0")
+        self.ui.put(("proxy", "removido"))
+
+    def ver_proxy(self):
+        atual = self.proxy_no_emulador()
+        self.ui.put(("proxy", "info", atual))
+
+
+# ---------------------------------------------------------------- API do painel de e-mails
+
+class ApiErro(Exception):
+    def __init__(self, msg, auth=False):
+        super().__init__(msg)
+        self.auth = auth
+
+
+def pedir_api(api, token, caminho, dados=None, timeout=10):
+    """GET (ou POST com `dados`) na API do painel de e-mails, com o token. Devolve o JSON."""
+    import urllib.error
+    import urllib.request
+    headers = {"Accept": "application/json", "User-Agent": "PainelTextos"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    corpo = None
+    if dados is not None:
+        corpo = json.dumps(dados).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(api.rstrip("/") + caminho, data=corpo, headers=headers,
+                                 method="POST" if corpo is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ApiErro("token inválido", auth=True)
+        raise ApiErro(f"o servidor respondeu HTTP {e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiErro(f"servidor fora do ar ({getattr(e, 'reason', e)})")
+    except ValueError:
+        raise ApiErro("a resposta não é da API do painel")
+
+
+class ClienteEmail:
+    """Busca o /status da API do painel de e-mails a cada 10 s, numa thread própria."""
+
+    def __init__(self, ui, api, token):
+        self.ui, self.api, self.token = ui, api, token
+        self.parar = threading.Event()
+        self.agora = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not self.parar.is_set():
+            try:
+                dados = pedir_api(self.api, self.token, "/status")
+                if not isinstance(dados, dict) or not isinstance(dados.get("contas"), list):
+                    raise ApiErro("a resposta não é da API do painel")
+                if not self.parar.is_set():
+                    self.ui.put(("email_status", dados))
+            except ApiErro as e:
+                if not self.parar.is_set():
+                    self.ui.put(("email_erro", str(e), e.auth))
+            self.agora.wait(EMAIL_INTERVALO_S)
+            self.agora.clear()
+
+    def atualizar(self):
+        self.agora.set()
+
+    def fechar(self):
+        self.parar.set()
+        self.agora.set()
+
+
+def achar_codigo(texto):
+    """Código de verificação num assunto de e-mail (só os dígitos), ou "".
+    Ordem: número logo depois de "código", "code", "PIN"...; 6 dígitos; "123 456" ou "123-456";
+    5 a 8 dígitos; 4 dígitos que não pareçam um ano (19xx, 20xx)."""
+    texto = str(texto or "")
+    num = r"(?<!\d)(\d{3,4}[ -]\d{3,4}|\d{4,8})(?!\d)"
+    padroes = (r"(?i)(?:c[óo]digo|code|pin|otp|token|senha)\D{0,30}?" + num,
+               r"(?<!\d)(\d{6})(?!\d)", r"(?<!\d)(\d{3,4}[ -]\d{3,4})(?!\d)",
+               r"(?<!\d)(\d{5,8})(?!\d)", r"(?<!\d)((?!19|20)\d{4})(?!\d)")
+    for padrao in padroes:
+        m = re.search(padrao, texto)
+        if m:
+            return re.sub(r"\D", "", m.group(1))
+    return ""
+
+
+def tempo_relativo(iso):
+    """"agora", "5 min", "3 h" ou a data, como no site."""
+    if not iso:
+        return "—"
+    import datetime as dt
+    try:
+        quando = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return str(iso)
+    if quando.tzinfo is None:
+        quando = quando.astimezone()
+    seg = (dt.datetime.now(dt.timezone.utc) - quando).total_seconds()
+    if seg < 45:
+        return "agora"
+    if seg < 3600:
+        return f"{round(seg / 60)} min"
+    if seg < 86400:
+        return f"{round(seg / 3600)} h"
+    return quando.astimezone().strftime("%d/%m")
+
+
+# ---------------------------------------------------------------- Windows: atalhos e acoplamento
+
+class AtalhosGlobais:
+    """Registra as teclas das mensagens e gravações no Windows para funcionarem com o emulador em foco."""
+
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    MOD_NOREPEAT = 0x4000
+
+    def __init__(self, ui, lista):
+        """lista: [(chave, mod, vk, nome)]; ao apertar, manda ("atalho", chave) para a janela."""
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes, self.wintypes = ctypes, wintypes
+        self.ui = ui
+        self.thread_id = None
+        self.falhas = []
+        pronto = threading.Event()
+        self.thread = threading.Thread(target=self._loop, args=(lista, pronto), daemon=True)
+        self.thread.start()
+        pronto.wait(2)
+
+    def _loop(self, lista, pronto):
+        ctypes, wintypes = self.ctypes, self.wintypes
+        user32 = ctypes.windll.user32
+        self.thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+        chaves = {}
+        for n, (chave, mod, vk, nome) in enumerate(lista, start=1):
+            if user32.RegisterHotKey(None, n, mod | self.MOD_NOREPEAT, vk):
+                chaves[n] = chave
+            else:
+                self.falhas.append(nome)
+        pronto.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_HOTKEY and int(msg.wParam) in chaves:
+                self.ui.put(("atalho", chaves[int(msg.wParam)]))
+        for n in chaves:
+            user32.UnregisterHotKey(None, n)
+
+    def parar(self):
+        if self.thread_id:
+            self.ctypes.windll.user32.PostThreadMessageW(self.thread_id, self.WM_QUIT, 0, 0)
+            self.thread.join(1)  # libera as teclas antes de alguém registrar de novo
+
+
+class Acoplador:
+    """Acha a janela do emulador e calcula onde o painel deve ficar ao lado dela."""
+
+    # Início do título da janela de cada emulador conhecido.
+    TITULOS = ("Android Emulator", "BlueStacks", "LDPlayer", "MuMu", "NoxPlayer", "MEmu")
+    DWMWA_EXTENDED_FRAME_BOUNDS = 9
+    VAO = 6  # espaço entre o emulador e o painel, em pixels
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.c, self.w = ctypes, wintypes
+        self.u = ctypes.windll.user32
+        self.dwm = ctypes.windll.dwmapi
+        self.u.IsWindow.argtypes = [wintypes.HWND]
+        self.u.IsWindowVisible.argtypes = [wintypes.HWND]
+        self.u.IsIconic.argtypes = [wintypes.HWND]
+        self.u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        self.u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        self.u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self.u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        self.u.MonitorFromWindow.restype = wintypes.HANDLE
+        self.hwnd = None
+
+    def _janelas(self):
+        lista = []
+        tipo = self.c.WINFUNCTYPE(self.c.c_bool, self.w.HWND, self.w.LPARAM)
+
+        def cb(h, _):
+            if self.u.IsWindowVisible(h):
+                lista.append(h)
+            return True
+        self.u.EnumWindows(tipo(cb), 0)
+        return lista
+
+    def _titulo(self, h):
+        buf = self.c.create_unicode_buffer(256)
+        self.u.GetWindowTextW(h, buf, 256)
+        return buf.value
+
+    def _pid(self, h):
+        pid = self.w.DWORD()
+        self.u.GetWindowThreadProcessId(h, self.c.byref(pid))
+        return pid.value
+
+    def visivel(self, h):
+        """Retângulo visível da janela (sem a sombra invisível do Windows 10/11)."""
+        r = self.w.RECT()
+        if self.dwm.DwmGetWindowAttribute(self.w.HWND(h), self.DWMWA_EXTENDED_FRAME_BOUNDS,
+                                          self.c.byref(r), self.c.sizeof(r)) != 0:
+            self.u.GetWindowRect(h, self.c.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    def externo(self, h):
+        r = self.w.RECT()
+        self.u.GetWindowRect(h, self.c.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    def _monitor(self, h):
+        class MONITORINFO(self.c.Structure):
+            _fields_ = [("cbSize", self.w.DWORD), ("rcMonitor", self.w.RECT),
+                        ("rcWork", self.w.RECT), ("dwFlags", self.w.DWORD)]
+        mi = MONITORINFO()
+        mi.cbSize = self.c.sizeof(mi)
+        self.u.GetMonitorInfoW(self.u.MonitorFromWindow(h, 2), self.c.byref(mi))
+        w = mi.rcWork
+        return w.left, w.top, w.right, w.bottom
+
+    def emulador(self, proprios):
+        if self.hwnd and self.u.IsWindow(self.hwnd) and self.u.IsWindowVisible(self.hwnd):
+            return self.hwnd
+        self.hwnd = None
+        for h in self._janelas():
+            if h not in proprios and self._titulo(h).startswith(self.TITULOS):
+                self.hwnd = h
+                break
+        return self.hwnd
+
+    def area(self, proprios):
+        """(esq, topo, dir, baixo, area_de_trabalho) visíveis do emulador, ou None se não há emulador."""
+        h = self.emulador(proprios)
+        if not h or self.u.IsIconic(h):
+            return None
+        esq, topo, dir_, baixo = self.visivel(h)
+        # A barra de botões do emulador do Android Studio é outra janela do mesmo processo,
+        # colada à direita. Soma ela para o painel não ficar por cima.
+        pid = self._pid(h)
+        for o in self._janelas():
+            if o == h or o in proprios or self._pid(o) != pid:
+                continue
+            ol, ot, orr, ob = self.visivel(o)
+            if dir_ - 30 <= ol <= dir_ + 40 and ot < baixo and ob > topo:
+                dir_ = max(dir_, orr)
+        return esq, topo, dir_, baixo, self._monitor(h)
+
+
+# ---------------------------------------------------------------- janela
+
+class Painel:
+    def __init__(self, root, tudo=False):
+        """tudo=True: abre também o painel de gravações e e-mails e liga o emulador (IniciarTudo)."""
+        self.root = root
+        self.dados = carregar()
+        self.cfg = self.dados["config"]
+        self.textos = self.dados["textos"]
+        self.ui = queue.Queue()
+        self.adb = Adb(self.cfg, self.ui)
+        self.atalhos = None
+        self.acoplador = None
+        self.cartoes = []
+        self.pg = None  # janela de gravações (PainelGravacoes)
+        self.replay_solto = False  # replay pela tecla com a janela de gravações escondida
+        self.email = None         # ClienteEmail conectado à API do painel de e-mails
+        self.email_dados = None   # último /status recebido
+        self.email_estado = ""    # "ao vivo 23:59:01", "servidor fora do ar"...
+        self.email_ok = False
+        self.rolaveis = {}  # janela -> canvas rolável, para a roda do mouse
+        self.avds = []                 # aparelhos virtuais do Android Studio
+        self.apps = []                 # apps instalados no emulador (menu "Abrir ao ligar")
+        self.ligando_emulador = False
+        self.trocando_proxy = False
+        self.tem_emulador = None       # janela do emulador aberta? (None = não dá para saber)
+        self.btn_ligar = None
+        self._atalhos_grav = None      # cópia das teclas das gravações (ver atalhos_gravacoes)
+        self.status_txt = "Toque na caixa de texto do emulador e clique numa mensagem."
+        self.status_tipo = "info"
+        self.familia = self._escolher_fonte()
+
+        root.title("Textos prontos")
+        root.attributes("-topmost", True)
+        root.minsize(280, 320)
+        try:
+            root.geometry(self.cfg["geometria"] or "380x600")
+        except tk.TclError:
+            root.geometry("380x600")
+        root.protocol("WM_DELETE_WINDOW", self.fechar)
+        root.bind("<KeyPress>", self.tecla_local)
+        root.bind_all("<MouseWheel>", self.rolar)
+        root.bind_all("<Button-4>", self.rolar)
+        root.bind_all("<Button-5>", self.rolar)
+
+        self.ultima_bio = None
+        self.auto_id = None        # after() do curtir automático (None = desligado)
+        self.auto_falta = 0        # segundos até a próxima curtida automática
+        self.auto_total = 0        # curtidas feitas desde que ligou
+        self.auto_falhas = 0       # falhas seguidas (3 = desliga sozinho)
+        self.barra_auto = None
+        self.resetando = False     # limpando/reinstalando o TikTok (botão ♻)
+        self.assist = None  # assistente de criar conta (fica aqui para sobreviver se o painel da direita fechar)
+        self.migrar_passos_antigos()
+        self.conferir_acoes()
+        if self.cfg.get("email_token"):
+            self.conectar_email()
+        if tudo:
+            self.cfg["painel_gravacoes"] = True
+        self.construir()
+        if self.cfg.get("painel_gravacoes"):
+            self.pg = PainelGravacoes(self)
+        self.registrar_atalhos()
+        if WINDOWS:
+            try:
+                self.acoplador = Acoplador()
+            except Exception:
+                self.acoplador = None
+        if self.cfg["modo"] == "digitar":
+            self.adb.agendar(self.adb.ativar_digitar)
+        threading.Thread(target=self.adb.buscar_avds, daemon=True).start()
+        if tudo:  # se já estiver ligado, só avisa
+            self.root.after(500, self.ligar_emulador)
+        self.saudacao_atual = saudacao()
+        self.root.after(50, self.processar_fila)
+        self.root.after(300, self.acompanhar_emulador)
+        self.root.after(60_000, self.verificar_saudacao)
+
+    # --- utilidades
+
+    def _escolher_fonte(self):
+        if WINDOWS:
+            return "Segoe UI"
+        disponiveis = set(tkfont.families(self.root))
+        for f in ("Ubuntu", "Noto Sans", "Cantarell", "DejaVu Sans"):
+            if f in disponiveis:
+                return f
+        return "Helvetica"
+
+    @property
+    def t(self):
+        return TEMAS[self.cfg["tema"]]
+
+    def fonte(self, delta=0, peso="normal"):
+        return (self.familia, max(9, self.cfg["fonte"] + delta), peso)
+
+    def salvar(self):
+        try:
+            gravar(self.dados)
+        except OSError as e:
+            self.status(f"Não consegui salvar: {e}", "erro")
+
+    # --- fila vinda das threads
+
+    def processar_fila(self):
+        try:
+            while True:
+                msg = self.ui.get_nowait()
+                if msg[0] == "status":
+                    self.status(msg[1], "erro" if msg[2] else "info")
+                elif msg[0] == "enviado":
+                    self.status(f"Enviado: {msg[1]}", "ok")
+                elif msg[0] == "atalho":
+                    self.acionar(msg[1])
+                elif msg[0] == "voltar_colar":
+                    self.cfg["modo"] = "colar"
+                    self.salvar()
+                    self.construir()
+                elif msg[0] == "salvar":
+                    self.salvar()
+                elif msg[0] == "avds":
+                    self.avds = msg[1]
+                elif msg[0] == "apps":
+                    self.apps = msg[1]
+                elif msg[0] == "emulador":
+                    self.ligando_emulador = msg[1] == "ligando"
+                    if msg[1] == "pronto":
+                        self.status(msg[2], "ok")
+                    elif msg[1] == "falhou":
+                        self.status(msg[2], "erro")
+                    self.atualizar_botao_ligar()
+                elif msg[0].startswith(("grav_", "replay_")) and self.pg:
+                    self.pg.mensagem(msg)
+                elif msg[0] == "campo":
+                    _, tipo, achou, botao = msg
+                    nome = {"email": "e-mail", "senha": "senha", "codigo": "código", "bio": "bio"}[tipo]
+                    if achou:
+                        aviso, cor = f"Colado no campo de {nome}" + (f" e toquei em {botao}." if botao else "."), "ok"
+                    else:
+                        aviso, cor = f"Não achei o campo de {nome} na tela: colei no campo em foco.", "erro"
+                    self.status(aviso, cor)
+                    if self.pg:
+                        self.pg.status(aviso, cor)
+                elif msg[0] in ("campo_errado", "campo_vazio"):
+                    nome = {"email": "e-mail", "senha": "senha", "codigo": "código", "bio": "bio"}[msg[1]]
+                    aviso = (f"Esta tela não tem o campo de {nome}. Não colei nada. Vá para a tela certa e tente "
+                             "de novo." if msg[0] == "campo_errado" else
+                             "O texto não chegou ao emulador. Espere 2 segundos e tente de novo.")
+                    if self.pg:
+                        self.pg.assistente_falhou(msg[1])
+                        self.pg.status(aviso, "erro")
+                    self.status(aviso, "erro")
+                elif msg[0] == "perfil":
+                    _, tipo, ok, detalhe = msg
+                    if ok:
+                        aviso = "Bio salva no perfil." if tipo == "bio" else "Foto de perfil trocada."
+                    else:
+                        aviso = (f"Não consegui pôr a {'bio' if tipo == 'bio' else 'foto'} no perfil: {detalhe}. "
+                                 "Tente de novo ou faça esse passo na mão.")
+                    self.status(aviso, "ok" if ok else "erro")
+                    if self.pg:
+                        if not ok:
+                            self.pg.assistente_falhou(tipo)
+                        self.pg.status(aviso, "ok" if ok else "erro")
+                elif msg[0] == "curtido":
+                    if self.auto_id:
+                        self.auto_total += 1
+                        self.auto_falhas = 0
+                        self.status(f"Curtido ♥ ({self.auto_total} no automático)", "ok")
+                        self.atualizar_barra_auto()
+                    else:
+                        self.status("Curtido ♥", "ok")
+                elif msg[0] == "apps_resetados":
+                    self.resetando = False
+                    _, feitos, reinstalar = msg
+                    if feitos:
+                        self.status(" e ".join(feitos) + (" reinstalado(s) do zero." if reinstalar
+                                                          else ": dados e cache limpos."), "ok")
+                elif msg[0] == "curtir_falhou":
+                    self.status(msg[1], "erro")
+                    if self.auto_id:
+                        self.auto_falhas += 1
+                        if self.auto_falhas >= 3:
+                            self.parar_curtir_auto(f"Curtir automático desligado: 3 falhas seguidas ({msg[1]})")
+                elif msg[0] == "fotos_geradas" and self.pg:
+                    self.pg.fotos_geradas(msg[1], msg[2])
+                elif msg[0] == "foto_enviada":
+                    aviso = "Foto no emulador. No app: trocar foto → Galeria, ela é a primeira."
+                    self.status(aviso, "ok")
+                    if self.pg:
+                        self.pg.status(aviso, "ok")
+                elif msg[0] == "email_status":
+                    self.receber_emails(msg[1])
+                elif msg[0] == "email_erro":
+                    self.erro_emails(msg[1], msg[2])
+                elif msg[0] == "email_ping" and self.pg:
+                    self.pg.resposta_conexao(*msg[1:])
+                elif msg[0] == "proxy":
+                    self.receber_proxy(msg)
+                elif msg[0] == "data":
+                    _, ok, detalhe = msg
+                    if ok:
+                        aviso, cor = "Data de nascimento posta" + (f" e toquei em {detalhe}." if detalhe else "."), "ok"
+                    else:
+                        aviso, cor = f"Não consegui pôr a data: {detalhe}. Ponha à mão e clique em Pular.", "erro"
+                    self.status(aviso, cor)
+                    if self.pg:
+                        if not ok:
+                            self.pg.assistente_falhou("data")
+                        self.pg.status(aviso, cor)
+                elif msg[0] == "replay_fim":  # replay pela tecla com o painel de gravações escondido
+                    self.replay_solto = False
+                    self.status("Replay interrompido." if msg[1] else "Replay terminado.", "info" if msg[1] else "ok")
+        except queue.Empty:
+            pass
+        self.root.after(50, self.processar_fila)
+
+    def status(self, texto, tipo="info"):
+        self.status_txt, self.status_tipo = texto, tipo
+        if getattr(self, "lbl_status", None) and self.lbl_status.winfo_exists():
+            cor = {"ok": self.t["ok"], "erro": self.t["erro"]}.get(tipo, self.t["muted"])
+            self.lbl_status.configure(text=texto, fg=self.t["erro"] if tipo == "erro" else self.t["muted"])
+            self.lbl_ponto.configure(fg=cor)
+
+    def verificar_saudacao(self):
+        """Redesenha os cartões quando muda de Bom dia para Boa tarde etc."""
+        if saudacao() != self.saudacao_atual:
+            self.saudacao_atual = saudacao()
+            self.construir()
+        self.root.after(60_000, self.verificar_saudacao)
+
+    # --- atalhos
+
+    def todos_atalhos(self):
+        """[(chave, atalho)] das mensagens e das gravações.
+        chave = ("msg", índice) ou ("grav", pasta, nome)."""
+        lista = [(("msg", i), t["atalho"]) for i, t in enumerate(self.textos) if t.get("atalho")]
+        acoes = [(("acao", k), a) for k, a in (self.cfg.get("atalhos_acoes") or {}).items()]
+        return lista + self.atalhos_gravacoes() + acoes
+
+    def conferir_acoes(self):
+        """Tira das ações as teclas que uma mensagem ou gravação já usa (elas têm prioridade)."""
+        acoes = self.cfg.get("atalhos_acoes")
+        if not isinstance(acoes, dict):
+            acoes = self.cfg["atalhos_acoes"] = {}
+        usadas = {a["nome"] for c, a in self.todos_atalhos() if c[0] != "acao"}
+        for k in [k for k, a in acoes.items() if a["nome"] in usadas]:
+            del acoes[k]
+
+    def atalhos_gravacoes(self):
+        """Teclas das gravações. Lê os arquivos uma vez e guarda: esta lista é usada a cada tecla
+        apertada. Toda mudança nas gravações passa por registrar_atalhos, que limpa a cópia."""
+        if self._atalhos_grav is None:
+            lista = []
+            try:
+                for pasta, nomes in listar_gravacoes():
+                    for nome in nomes:
+                        try:
+                            g = ler_gravacao(arquivo_gravacao(pasta, nome))
+                        except (OSError, ValueError):
+                            continue
+                        if g["atalho"]:
+                            lista.append((("grav", pasta, nome), g["atalho"]))
+            except OSError:
+                pass
+            self._atalhos_grav = lista
+        return self._atalhos_grav
+
+    def dono_atalho(self, nome, exceto=None):
+        return next((c for c, a in self.todos_atalhos() if a["nome"] == nome and c != exceto), None)
+
+    @staticmethod
+    def descrever_dono(chave):
+        if chave[0] == "acao":
+            return f"em \"{NOMES_ACOES[chave[1]]}\""
+        return f"na mensagem {chave[1] + 1}" if chave[0] == "msg" else f"na gravação {chave[2]}"
+
+    def tirar_atalho(self, chave):
+        """Deixa a mensagem, gravação ou ação sem tecla (a tecla foi para outra)."""
+        if chave[0] == "acao":
+            self.cfg["atalhos_acoes"].pop(chave[1], None)
+            self.salvar()
+            return
+        if chave[0] == "msg":
+            self.textos[chave[1]]["atalho"] = None
+            self.salvar()
+            return
+        self._atalhos_grav = None
+        caminho = arquivo_gravacao(chave[1], chave[2])
+        try:
+            g = ler_gravacao(caminho)
+            escrever_passos(caminho, g["passos"], None, g["acao"])
+        except (OSError, ValueError):
+            pass
+
+    def acionar(self, chave):
+        if chave[0] == "msg":
+            self.enviar_indice(chave[1])
+        elif chave[0] == "acao":
+            self.acionar_acao(chave[1])
+        else:
+            self.acionar_gravacao(chave[1], chave[2])
+
+    def acionar_gravacao(self, pasta, nome):
+        try:
+            g = ler_gravacao(arquivo_gravacao(pasta, nome))
+        except (OSError, ValueError):
+            self.status(f"A gravação {nome} não existe mais.", "erro")
+            self.registrar_atalhos()
+            return
+        if g["acao"] == "usar":
+            self.cfg["gravacao_ativa"] = [pasta, nome]
+            self.salvar()
+            self.construir()
+            self.status(f"Em uso: {nome}.", "ok")
+            if self.pg:
+                self.pg.status(f"Em uso: {nome} (pela tecla {g['atalho']['nome']}).", "ok")
+        elif self.pg:
+            self.pg.repetir(pasta, nome)  # apertar de novo durante um replay para
+        elif self.replay_solto:
+            self.adb.parar.set()
+        else:
+            self.replay_solto = True
+            self.status(f"Replay de {nome}…")
+            self.adb.agendar(self.adb.repetir_passos, g["passos"])
+
+    # --- ações com tecla própria (código, senha, bio, assistente)
+
+    def ultimo_codigo(self, email=None, ignorar=None):
+        """(código, conta) do e-mail mais novo que tem código, ou None.
+        email: só dessa conta (senão, todas as não escondidas). ignorar: mensagens (data, assunto) que não contam."""
+        d = self.email_dados
+        if not d:
+            return None
+        achados = []
+        for c in d["contas"]:
+            if email and c.get("email") != email:
+                continue
+            if not email and c.get("email") in self.cfg["emails_ocultos"]:
+                continue
+            for m in c.get("mensagens") or []:
+                if ignorar is not None and (m.get("data"), m.get("assunto")) in ignorar:
+                    continue
+                cod = achar_codigo(m.get("assunto"))
+                if cod:
+                    achados.append((m.get("data") or "", cod, c))
+        if not achados:
+            return None
+        achados.sort(key=lambda x: x[0], reverse=True)
+        return achados[0][1], achados[0][2]
+
+    def colar_bio(self, frase, campo=None, avancar=False):
+        self.ultima_bio = frase
+        self.enviar_texto(frase, f"bio: {frase}", gravacao=False, campo=campo, avancar=avancar)
+
+    def sortear_bio(self):
+        bios = bios_de(self.cfg)
+        if not bios:
+            self.status("Não há frases de bio. Crie na aba Bio.", "erro")
+            return None
+        frase = secrets.choice([b for b in bios if b != self.ultima_bio] or bios)
+        self.colar_bio(frase)
+        return frase
+
+    def acionar_acao(self, acao):
+        if acao == "assistente":
+            if not self.pg:
+                self.mostrar_gravacoes()
+            self.pg.assistente_tecla()
+            return
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        if acao == "codigo":
+            a = self.pg.assist if self.pg else None
+            achado = self.ultimo_codigo(a["email"] if a and a.get("email") else None)
+            if not achado:
+                self.status("Nenhum código nos e-mails ainda." if self.email_dados
+                            else "A aba E-mails não está conectada.", "erro")
+                return
+            cod, conta = achado
+            self.enviar_texto(cod, f"código {cod} ({conta.get('email')})", gravacao=False, campo="codigo")
+        elif acao in ("senha", "email"):
+            contas = self.cfg["contas"]
+            if not contas:
+                self.status("Nenhuma conta guardada ainda (aba Contas).", "erro")
+                return
+            self.enviar_texto(contas[0][acao], "senha" if acao == "senha" else contas[0]["email"], gravacao=False,
+                              campo=acao)
+        elif acao == "curtir":
+            if self.auto_id:
+                self.parar_curtir_auto()
+            else:
+                self.iniciar_curtir_auto()
+        elif acao == "bio":
+            bios = bios_de(self.cfg)
+            if bios:
+                self.colar_bio(secrets.choice([b for b in bios if b != self.ultima_bio] or bios), campo="bio")
+            else:
+                self.status("Não há frases de bio. Crie na aba Bio.", "erro")
+
+    # --- curtir automático (F7 liga e desliga)
+
+    def tecla_curtir(self):
+        a = (self.cfg.get("atalhos_acoes") or {}).get("curtir")
+        return a["nome"] if a else ""
+
+    def intervalo_curtir(self):
+        try:
+            return min(3600, max(3, int(self.cfg.get("curtir_auto_s") or 30)))
+        except (TypeError, ValueError):
+            return 30
+
+    def _curtir_auto(self):
+        """Roda na thread do adb: a falha volta como mensagem para contar as falhas seguidas."""
+        try:
+            self.adb.curtir()
+        except AdbErro as e:
+            self.ui.put(("curtir_falhou", str(e)))
+
+    def iniciar_curtir_auto(self):
+        self.auto_total, self.auto_falhas = 0, 0
+        self.auto_falta = self.intervalo_curtir()
+        self.adb.agendar(self._curtir_auto)  # a primeira curtida sai na hora
+        self.auto_id = self.root.after(1000, self.tique_curtir)
+        self.mostrar_barra_auto()
+        tecla = self.tecla_curtir()
+        self.status(f"Curtir automático ligado: a cada {self.intervalo_curtir()} s."
+                    + (f" {tecla} desliga." if tecla else ""), "ok")
+
+    def parar_curtir_auto(self, aviso=None):
+        if self.auto_id:
+            self.root.after_cancel(self.auto_id)
+        self.auto_id = None
+        self.mostrar_barra_auto()
+        if aviso:
+            self.status(aviso, "erro")
+        else:
+            self.status(f"Curtir automático desligado ({self.auto_total} curtidas).", "info")
+
+    def tique_curtir(self):
+        self.auto_falta -= 1
+        if self.auto_falta <= 0:
+            if not (self.pg and self.pg.gravacao):  # gravando: não toca na tela, tenta no próximo ciclo
+                self.adb.agendar(self._curtir_auto)
+            self.auto_falta = self.intervalo_curtir()
+        self.atualizar_barra_auto()
+        self.auto_id = self.root.after(1000, self.tique_curtir)
+
+    def mostrar_barra_auto(self):
+        """Mostra a barra do cronômetro (acima dos botões) só com o curtir automático ligado."""
+        self.atualizar_botao_curtir()
+        b = self.barra_auto
+        if not b or not b.winfo_exists():
+            return
+        if self.auto_id:
+            if not b.winfo_ismapped():
+                b.pack(side="bottom", fill="x", padx=14, pady=(8, 0), before=self.sep_rodape)
+            self.atualizar_barra_auto()
+        else:
+            b.pack_forget()
+
+    def atualizar_botao_curtir(self):
+        b = getattr(self, "btn_curtir", None)
+        if not b or not b.winfo_exists():
+            return
+        t, lbl = self.t, b.label
+        if self.auto_id:
+            m, s = divmod(max(0, self.auto_falta), 60)
+            lbl.cor_normal = t["accent"]
+            lbl.configure(text=f"♥ {m:02d}:{s:02d}  ■", bg=t["accent"], fg=t["on_accent"])
+        else:
+            tecla = self.tecla_curtir()
+            lbl.cor_normal = t["surface"]
+            lbl.configure(text="♥ Curtir auto" + (f" · {tecla}" if tecla else ""), bg=t["surface"], fg=t["text"])
+
+    def atualizar_barra_auto(self):
+        self.atualizar_botao_curtir()
+        lbl = getattr(self, "lbl_auto", None)
+        if not lbl or not lbl.winfo_exists():
+            return
+        m, s = divmod(max(0, self.auto_falta), 60)
+        lbl.configure(text=f"♥ Próxima em {m:02d}:{s:02d} · a cada {self.intervalo_curtir()} s"
+                           + (f" · {self.auto_total} feitas" if self.auto_total else ""))
+
+    def editar_tempo_curtir(self):
+        """Janela para mudar o intervalo do curtir automático (aceita 30, 90s, 1:30 ou 2m)."""
+        t = self.t
+        d = tk.Toplevel(self.root, bg=t["bg"], padx=18, pady=16)
+        d.title("Curtir automático")
+        d.attributes("-topmost", True)
+        d.transient(self.root)
+        d.geometry(f"+{self.root.winfo_rootx() + 10}+{self.root.winfo_rooty() + 60}")
+        tk.Label(d, text="Curtir automático", font=self.fonte(2, "bold"), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x")
+        tecla = self.tecla_curtir()
+        tk.Label(d, text="Tempo entre uma curtida e outra (ex.: 30, 1:30 ou 2m)."
+                         + (f"\n{tecla} liga e desliga." if tecla else ""),
+                 font=self.fonte(-3), bg=t["bg"], fg=t["muted"], anchor="w", justify="left").pack(
+            fill="x", pady=(8, 2))
+        moldura = tk.Frame(d, bg=t["accent"])
+        moldura.pack(fill="x")
+        var = tk.StringVar(value=str(self.intervalo_curtir()))
+        ent = tk.Entry(moldura, textvariable=var, font=self.fonte(), bg=t["input"], fg=t["text"], width=18,
+                       insertbackground=t["text"], relief="flat", bd=0, highlightthickness=0)
+        ent.pack(fill="x", padx=1, pady=1, ipady=6, ipadx=6)
+        rapidos = tk.Frame(d, bg=t["bg"])
+        rapidos.pack(fill="x", pady=(8, 0))
+        for seg, rot in ((10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")):
+            self.botao(rapidos, rot, lambda seg=seg: var.set(str(seg)), fonte=self.fonte(-4), padx=6,
+                       pady=3).pack(side="left", padx=(0, 4))
+        erro = tk.Label(d, text="", font=self.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w", justify="left",
+                        wraplength=280)
+        erro.pack(fill="x", pady=(6, 8))
+
+        def ler(txt):
+            txt = txt.strip().lower().replace(" ", "").replace(",", ".")
+            try:
+                if ":" in txt:
+                    mm, ss = txt.split(":", 1)
+                    return int(mm or 0) * 60 + int(ss or 0)
+                if txt.endswith("min"):
+                    return round(float(txt[:-3]) * 60)
+                if txt.endswith("m"):
+                    return round(float(txt[:-1]) * 60)
+                return round(float(txt.rstrip("s")))
+            except ValueError:
+                return None
+
+        def salvar(e=None):
+            seg = ler(var.get())
+            if seg is None:
+                erro.configure(text="Escreva um tempo, por exemplo 30 ou 1:30.")
+                return "break"
+            if not 3 <= seg <= 3600:
+                erro.configure(text="Use de 3 segundos a 60 minutos.")
+                return "break"
+            self.cfg["curtir_auto_s"] = seg
+            self.salvar()
+            d.destroy()
+            if self.auto_id:  # ligado: recomeça a contagem com o tempo novo
+                self.auto_falta = seg
+                self.atualizar_barra_auto()
+            self.status(f"Curtir automático: a cada {seg} s.", "ok")
+            return "break"
+
+        def cancelar(e=None):
+            d.destroy()
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        self.botao(linha, "Cancelar", cancelar, pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.botao(linha, "Salvar", salvar, "primario", fonte=self.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        d.bind("<Return>", salvar)
+        d.bind("<Escape>", cancelar)
+        d.grab_set()
+        ent.focus_set()
+        ent.select_range(0, "end")
+
+    # --- limpar / reinstalar o TikTok e o TikTok Studio
+
+    def menu_resetar(self, widget):
+        m = self.novo_menu()
+        dois = " e ".join(nome_app(p) for p in APPS_RESET)
+        for p in APPS_RESET:
+            m.add_command(label=f"Limpar dados e cache: {nome_app(p)}",
+                          command=lambda p=p: self.resetar((p,), False))
+        m.add_command(label="Limpar dados e cache: os dois", command=lambda: self.resetar(APPS_RESET, False))
+        m.add_separator()
+        for p in APPS_RESET:
+            arq = achar_instalador(p)
+            m.add_command(label=f"Desinstalar e reinstalar: {nome_app(p)}"
+                                + ("" if arq else "  (sem instalador)"),
+                          command=lambda p=p: self.resetar((p,), True), state="normal" if arq else "disabled")
+        tem_todos = all(achar_instalador(p) for p in APPS_RESET)
+        m.add_command(label="Desinstalar e reinstalar: os dois" + ("" if tem_todos else "  (falta instalador)"),
+                      command=lambda: self.resetar(APPS_RESET, True), state="normal" if tem_todos else "disabled")
+        m.add_separator()
+        m.add_command(label="Abrir a pasta dos instaladores", command=self.abrir_pasta_apps)
+        m.add_separator()
+        m.add_command(label="Desinstalar e reinstalar o emulador (wipe data + cold boot)…",
+                      command=self.reinstalar_emulador)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() - 10)
+
+    # --- proxy (IP) do emulador
+
+    def trocar_proxy(self, aleatorio=False, renovar=False, baixar=False):
+        if self.trocando_proxy:
+            self.status("Já estou trocando o proxy. Espere terminar.", "erro")
+            return
+        self.trocando_proxy = True
+        self.atualizar_botao_proxy()
+        self.status("Baixando proxies grátis da internet…" if baixar else "Trocando o proxy do emulador…")
+        threading.Thread(target=self.adb.trocar_proxy, daemon=True,
+                         args=(list(self.cfg["proxies"]), self.cfg["proxy_atual"], aleatorio, renovar,
+                               baixar)).start()
+
+    def menu_proxy(self, widget):
+        m = self.novo_menu()
+        m.add_command(label="Próximo proxy", command=self.trocar_proxy)
+        m.add_command(label="Proxy aleatório", command=lambda: self.trocar_proxy(aleatorio=True))
+        m.add_command(label="Baixar proxies grátis da internet e trocar",
+                      command=lambda: self.trocar_proxy(baixar=True))
+        m.add_command(label=f"Buscar proxies novos no {ARQ_PROXIES}", command=lambda: self.trocar_proxy(renovar=True))
+        m.add_separator()
+        m.add_command(label="Ver o proxy do emulador", command=lambda: self.adb.agendar(self.adb.ver_proxy))
+        m.add_command(label="Remover proxy (voltar ao IP normal)",
+                      command=lambda: self.adb.agendar(self.adb.remover_proxy))
+        m.add_separator()
+        caminho = arquivo_proxies()
+        m.add_command(label=f"Abrir o {ARQ_PROXIES}" + ("" if caminho else "  (não encontrado)"),
+                      command=lambda: self.abrir_arquivo(caminho), state="normal" if caminho else "disabled")
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() - 10)
+
+    def abrir_arquivo(self, caminho):
+        try:
+            if WINDOWS:
+                os.startfile(caminho)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", caminho])
+        except OSError as e:
+            self.status(f"Não consegui abrir: {e}", "erro")
+
+    def receber_proxy(self, msg):
+        if msg[1] in ("ok", "falhou"):
+            self.trocando_proxy = False
+        if msg[1] == "ok":
+            _, _, proxy, ip, lista = msg
+            self.cfg["proxies"], self.cfg["proxy_atual"] = lista, proxy
+            self.salvar()
+            self.status(f"Proxy trocado: {proxy} → IP {ip}. Reinicie o app para valer.", "ok")
+        elif msg[1] == "falhou":
+            self.status(msg[2], "erro")
+        elif msg[1] == "removido":
+            self.cfg["proxy_atual"] = ""
+            self.salvar()
+            self.status("Proxy removido: o emulador voltou ao IP normal.", "ok")
+        elif msg[1] == "info":
+            self.status(f"Proxy no emulador: {msg[2] or 'nenhum (IP normal)'}.", "ok")
+            if msg[2] != self.cfg["proxy_atual"]:
+                self.cfg["proxy_atual"] = msg[2]
+                self.salvar()
+        self.atualizar_botao_proxy()
+
+    def atualizar_botao_proxy(self):
+        b = getattr(self, "btn_proxy", None)
+        if not b or not b.winfo_exists():
+            return
+        if self.trocando_proxy:
+            texto = "🌐 Trocando o proxy…"
+        elif self.cfg["proxy_atual"]:
+            texto = f"🌐 Trocar proxy · {self.cfg['proxy_atual'].split(':')[0]}"
+        else:
+            texto = "🌐 Trocar proxy (IP do emulador)"
+        b.label.configure(text=texto)
+
+    def reinstalar_emulador(self):
+        if self.ligando_emulador:
+            self.status("O emulador já está ligando. Espere terminar.", "erro")
+            return
+        if self.resetando:
+            self.status("Espere terminar a limpeza/instalação que está rodando.", "erro")
+            return
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        avd = self.cfg.get("avd") or (self.avds[0] if self.avds else "")
+        if not messagebox.askyesno(
+                "Reinstalar o emulador",
+                f"Desinstalar e reinstalar o emulador {avd or ''} do zero?\n\n"
+                "• Fecha o emulador\n• Apaga o aparelho virtual inteiro (apps, contas, fotos, snapshots)\n"
+                "• Recria com a mesma configuração e liga com wipe data + cold boot\n\n"
+                "Não dá para desfazer.", icon="warning", parent=self.root):
+            return
+        if self.auto_id:
+            self.parar_curtir_auto()
+        self.ligando_emulador = True
+        self.atualizar_botao_ligar()
+        self.status("Reinstalando o emulador…")
+        self.adb.agendar(self.adb.reinstalar_emulador, avd or None)
+
+    def resetar(self, pacotes, reinstalar):
+        if self.resetando:
+            self.status("Espere terminar a limpeza/instalação que está rodando.", "erro")
+            return
+        nomes = " e ".join(nome_app(p) for p in pacotes)
+        if reinstalar:
+            pergunta = (f"Desinstalar e reinstalar {nomes}?\n\nApaga tudo do app no emulador (a conta sai). "
+                        "Instaladores:\n" + "\n".join(f"• {os.path.basename(achar_instalador(p) or '?')}"
+                                                       for p in pacotes))
+        else:
+            pergunta = f"Limpar dados e cache de {nomes}?\n\nA conta sai e o app volta como recém-instalado."
+        if not messagebox.askyesno("Limpar / reinstalar", pergunta, parent=self.root):
+            return
+        if self.auto_id:  # sem curtir no meio da reinstalação
+            self.parar_curtir_auto()
+        self.resetando = True
+        self.status("Começando…")
+        self.adb.agendar(self.adb.resetar_apps, tuple(pacotes), reinstalar)
+
+    def abrir_pasta_apps(self):
+        os.makedirs(PASTA_APPS, exist_ok=True)
+        try:
+            if WINDOWS:
+                os.startfile(PASTA_APPS)
+            else:
+                subprocess.Popen(["xdg-open", PASTA_APPS])
+        except OSError as e:
+            self.status(f"Não consegui abrir: {e}", "erro")
+
+    def registrar_atalhos(self):
+        self._atalhos_grav = None  # as gravações podem ter mudado: lê de novo
+        self.parar_atalhos()
+        if not WINDOWS or not self.cfg.get("atalhos_globais"):
+            return
+        lista, vistos = [], set()
+        for chave, a in self.todos_atalhos():
+            if a.get("vk") and a["nome"] not in vistos:  # tecla repetida (arquivo mexido à mão): vale a 1ª
+                vistos.add(a["nome"])
+                lista.append((chave, a["mod"], a["vk"], a["nome"]))
+        try:
+            self.atalhos = AtalhosGlobais(self.ui, lista)
+        except Exception as e:
+            self.status(f"Atalhos globais indisponíveis: {e}", "erro")
+            return
+        if self.atalhos.falhas:
+            self.status("Teclas em uso por outro programa: " + ", ".join(self.atalhos.falhas), "erro")
+
+    def parar_atalhos(self):
+        if self.atalhos:
+            self.atalhos.parar()
+            self.atalhos = None
+
+    def tecla_local(self, e):
+        """Atalhos com o painel em foco, quando os globais estão desligados (ou fora do Windows)."""
+        if self.atalhos:
+            return
+        apertado, _ = atalho_do_evento(e)
+        if not apertado:
+            return
+        for chave, a in self.todos_atalhos():
+            if a["mod"] != apertado["mod"]:
+                continue
+            if (a["vk"] == apertado["vk"]) if WINDOWS else (a["keysym"].lower() == apertado["keysym"].lower()):
+                self.acionar(chave)
+                return "break"
+
+    def tecla_livre(self):
+        usados = {a["nome"] for _, a in self.todos_atalhos()}
+        for n in range(1, MAX_ATALHOS + 1):
+            if f"F{n}" not in usados:
+                return atalho_f(n)
+        return None
+
+    def aplicar(self):
+        """Depois de mudar a lista de mensagens: salva, registra as teclas e redesenha."""
+        self.salvar()
+        self.registrar_atalhos()
+        self.construir()
+
+    # --- acoplamento ao emulador
+
+    def acompanhar_emulador(self):
+        estado = "desligado"
+        if self.acoplador and self.cfg.get("acoplar"):
+            try:
+                estado = "acoplado" if self.encaixar() else "procurando"
+            except Exception:
+                estado = "procurando"
+        tem = None
+        if self.acoplador:
+            try:
+                tem = bool(self.acoplador.emulador([h for _, h in self.janelas_proprias()]))
+            except Exception:
+                tem = None
+        if tem != self.tem_emulador:
+            if tem is not None and self.tem_emulador is not None:  # ajuda a entender quedas do emulador
+                registrar("janela do emulador apareceu" if tem else "janela do emulador sumiu")
+            self.tem_emulador = tem
+            self.atualizar_botao_ligar()
+        self.atualizar_pilula(estado)
+        self.root.after(250, self.acompanhar_emulador)
+
+    def janelas_proprias(self):
+        janelas = [(self.root, int(self.root.wm_frame(), 16))]
+        if self.pg:
+            janelas.append((self.pg.win, int(self.pg.win.wm_frame(), 16)))
+        return janelas
+
+    # --- ligar o emulador
+
+    def ligar_emulador(self, avd=None):
+        if self.ligando_emulador:
+            self.status("O emulador já está ligando. Espere a janela dele abrir.")
+            return
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        if avd:
+            self.cfg["avd"] = avd
+            self.salvar()
+        self.ligando_emulador = True
+        self.atualizar_botao_ligar()
+        self.status("Procurando o emulador…")
+        self.adb.agendar(self.adb.ligar_emulador, avd)
+
+    def mudar_app_ao_ligar(self):
+        self.cfg["app_ao_ligar"] = self.var_app.get()
+        self.salvar()
+        app = self.cfg["app_ao_ligar"]
+        self.status(f"Ao ligar o emulador, o painel abre {nome_app(app)}." if app
+                    else "Ao ligar o emulador, nenhum app é aberto.", "ok")
+
+    def atualizar_botao_ligar(self):
+        """Mostra o botão grande "Ligar emulador" quando não há janela de emulador aberta."""
+        b = self.btn_ligar
+        if not b or not b.winfo_exists():
+            return
+        mostrar = self.ligando_emulador or self.tem_emulador is False
+        b.label.configure(text="Ligando o emulador…" if self.ligando_emulador else "▶  Ligar emulador")
+        if mostrar and not b.visivel:
+            b.pack(fill="x", padx=14, pady=(0, 10), before=self.area_lista)
+        elif not mostrar and b.visivel:
+            b.pack_forget()
+        b.visivel = mostrar
+
+    def encaixar(self):
+        janelas = self.janelas_proprias()
+        area = self.acoplador.area([h for _, h in janelas])
+        if not area:
+            return False
+        esq, topo, dir_, baixo, tela = area
+        vao = Acoplador.VAO
+
+        def largura(h):
+            l, _, r, _ = self.acoplador.visivel(h)
+            return r - l
+
+        def cabe(x, w):
+            return x >= tela[0] and x + w <= tela[2]
+
+        # Mensagens do lado escolhido (ou do outro, se não couber)...
+        wm = largura(janelas[0][1])
+        opcoes = [(dir_ + vao, "direita"), (esq - vao - wm, "esquerda")]
+        if self.cfg["lado"] == "esquerda":
+            opcoes.reverse()
+        xm, lado_m = next((o for o in opcoes if cabe(o[0], wm)), opcoes[0])
+        self.posicionar(*janelas[0], xm, topo, baixo - topo)
+        # ...e gravações do lado oposto. Sem espaço, fica colada do lado de fora das mensagens.
+        if len(janelas) > 1:
+            wg = largura(janelas[1][1])
+            if lado_m == "direita":
+                candidatos = [esq - vao - wg, xm + wm + vao]
+            else:
+                candidatos = [dir_ + vao, xm - vao - wg]
+            xg = next((x for x in candidatos if cabe(x, wg)), None)
+            if xg is None:
+                xg = min(max(candidatos[0], tela[0]), tela[2] - wg)
+            self.posicionar(*janelas[1], xg, topo, baixo - topo)
+        return True
+
+    def posicionar(self, janela, h, x, y, altura_vis):
+        if not janela.winfo_ismapped():  # ainda abrindo: o tamanho medido não vale
+            return
+        vl, vt, vr, vb = self.acoplador.visivel(h)
+        el, et, er, eb = self.acoplador.externo(h)
+        # Diferença entre a área visível e o que o Tk chama de posição/tamanho.
+        x_ext, y_ext = x - (vl - el), y - (vt - et)
+        extra_altura = (vb - vt) - janela.winfo_height()
+        altura = max(320, altura_vis - extra_altura)
+        if (el, et) != (x_ext, y_ext) or janela.winfo_height() != altura:
+            largura = janela.geometry().split("x")[0]  # a largura pedida, não a medida no meio do desenho
+            janela.geometry(f"{largura}x{altura}+{x_ext}+{y_ext}")
+
+    def atualizar_pilula(self, estado):
+        p = getattr(self, "pilula", None)
+        if not p or not p.winfo_exists() or getattr(p, "estado", None) == estado:
+            return
+        p.estado = estado
+        t = self.t
+        texto, bg, fg = {
+            "acoplado": ("● Acoplado", t["badge_bg"], t["badge_fg"]),
+            "procurando": ("○ Sem emulador", t["surface"], t["muted"]),
+            "desligado": ("○ Solto", t["surface"], t["muted"]),
+        }[estado]
+        p.label.configure(text=texto, bg=bg, fg=fg)
+        p.label.cor_normal = bg
+
+    def alternar_acoplar(self):
+        self.cfg["acoplar"] = not self.cfg.get("acoplar")
+        self.salvar()
+        if self.cfg["acoplar"]:
+            self.status("Painel acoplado ao emulador.")
+        else:
+            self.status("Painel solto: arraste para onde quiser.")
+
+    def mudar_lado(self):
+        self.cfg["lado"] = self.var_lado.get()
+        self.cfg["acoplar"] = True
+        self.salvar()
+
+    # --- gravações
+
+    def passos_ativos(self):
+        ref = self.cfg.get("gravacao_ativa")
+        if not ref:
+            return None
+        try:
+            return ler_passos(arquivo_gravacao(*ref))
+        except (OSError, ValueError):
+            return None
+
+    def migrar_passos_antigos(self):
+        """A versão anterior guardava uma gravação só dentro do textos.json: vira um arquivo em Geral."""
+        passos = self.cfg.pop("passos", None)
+        usar = self.cfg.pop("usar_passos", True)
+        if not passos:
+            return
+        try:
+            if any(nomes for _, nomes in listar_gravacoes()):
+                return
+            nome = nome_livre(PASTA_PADRAO, "Gravação")
+            escrever_passos(arquivo_gravacao(PASTA_PADRAO, nome), passos)
+        except OSError:
+            return
+        if usar:
+            self.cfg["gravacao_ativa"] = [PASTA_PADRAO, nome]
+        self.salvar()
+
+    def mostrar_gravacoes(self):
+        if not self.pg:
+            self.pg = PainelGravacoes(self)
+        self.cfg["painel_gravacoes"] = True
+        self.salvar()
+        self.status("Painel de gravações aberto.")
+
+    def esconder_gravacoes(self):
+        if self.pg:
+            self.pg.fechar()
+            self.pg = None
+        self.cfg["painel_gravacoes"] = False
+        self.salvar()
+        self.status("Painel de gravações escondido. Para mostrar de novo: ⚙ → Painel de gravações.")
+
+    def alternar_gravacoes(self):
+        if self.pg:
+            self.esconder_gravacoes()
+        else:
+            self.mostrar_gravacoes()
+
+    def mudar_espera(self, ms):
+        self.cfg["espera_passos_ms"] = ms
+        self.salvar()
+        if self.pg:
+            self.pg.construir()
+            self.pg.status(f"Espera mínima entre passos: {rotulo_espera(ms)}.", "ok")
+
+    # --- rolagem com a roda do mouse (vale para as duas janelas)
+
+    def rolar(self, e):
+        w = self.root.winfo_containing(e.x_root, e.y_root)
+        if not w:
+            return
+        canvas = self.rolaveis.get(str(w.winfo_toplevel()))
+        if not canvas or not canvas.winfo_exists() or canvas.lista.winfo_reqheight() <= canvas.winfo_height():
+            return
+        if e.num == 4:
+            canvas.yview_scroll(-1, "units")
+        elif e.num == 5:
+            canvas.yview_scroll(1, "units")
+        elif e.delta:
+            canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+    def lista_rolavel(self, pai, ao_mudar_largura=None):
+        """Área com rolagem que ocupa o resto da janela. Retorna o frame onde pôr os itens."""
+        t = self.t
+        area = tk.Frame(pai, bg=t["bg"])
+        area.pack(fill="both", expand=True, padx=(14, 4))
+        canvas = tk.Canvas(area, bg=t["bg"], highlightthickness=0, bd=0)
+        barra_rolagem = tk.Scrollbar(area, orient="vertical", command=canvas.yview, width=10)
+        lista = tk.Frame(canvas, bg=t["bg"])
+        janela = canvas.create_window((0, 0), window=lista, anchor="nw")
+        canvas.configure(yscrollcommand=barra_rolagem.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.lista = lista
+
+        def ajustar(_=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            precisa = lista.winfo_reqheight() > canvas.winfo_height()
+            if precisa and not barra_rolagem.winfo_ismapped():
+                barra_rolagem.pack(side="right", fill="y", before=canvas)
+            elif not precisa and barra_rolagem.winfo_ismapped():
+                barra_rolagem.pack_forget()
+
+        def largura(e):
+            canvas.itemconfigure(janela, width=e.width - 10)
+            if ao_mudar_largura:
+                ao_mudar_largura(e.width)
+            ajustar()
+
+        canvas.bind("<Configure>", largura)
+        lista.bind("<Configure>", ajustar)
+        self.rolaveis[str(pai.winfo_toplevel())] = canvas
+        return lista
+
+    # --- painel de e-mails
+
+    def conectar_email(self):
+        self.desconectar_email()
+        api = self.cfg.get("email_api") or EMAIL_API_PADRAO
+        self.email = ClienteEmail(self.ui, api, self.cfg["email_token"])
+        self.email_estado, self.email_ok = "conectando…", False
+
+    def desconectar_email(self):
+        if self.email:
+            self.email.fechar()
+            self.email = None
+        self.email_dados, self.email_estado, self.email_ok = None, "", False
+
+    def receber_emails(self, novo):
+        antes = self.email_dados
+        if antes:
+            totais = {c.get("email"): c.get("total", 0) for c in antes["contas"]}
+            for c in novo["contas"]:
+                anterior = totais.get(c.get("email"))
+                if anterior is not None and c.get("total", 0) > anterior:
+                    assunto = (c.get("mensagens") or [{}])[0].get("assunto", "")
+                    aviso = f"Novo e-mail para {c.get('nome') or c.get('email')}: {assunto}"
+                    self.status(aviso, "ok")
+                    if self.pg:
+                        self.pg.status(aviso, "ok")
+                    break
+        mudou = antes is None or antes.get("contas") != novo.get("contas")
+        self.email_dados, self.email_ok = novo, True
+        hora = time.strftime("%H:%M:%S")
+        self.email_estado = f"ao vivo · {hora}"
+        if self.pg:
+            self.pg.emails_atualizados(mudou)
+
+    def erro_emails(self, msg, auth):
+        self.email_ok = False
+        self.email_estado = "token inválido" if auth else msg
+        if self.pg:
+            self.pg.emails_atualizados(False)
+
+    def enviar_texto(self, texto, resumo=None, enter=False, gravacao=True, campo=None, avancar=False):
+        """Manda um texto qualquer para o emulador, do mesmo jeito que as mensagens.
+        gravacao=False: cola direto no campo em foco, sem rodar a gravação em uso.
+        campo="email"/"senha"/"codigo"/"bio": procura esse campo na tela, toca nele e cola (sem gravação);
+        avancar=True: depois toca em Continue/Next."""
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes de enviar.", "erro")
+            return
+        resumo = resumo or texto.replace("\n", " ")
+        resumo = resumo[:40] + ("…" if len(resumo) > 40 else "")
+        self.status("Enviando…")
+        if campo and self.cfg.get("achar_campos", True):
+            if self.cfg["modo"] != "digitar":
+                self.copiar(texto)
+            atraso = max(0, int(self.cfg.get("atraso_colar_ms", 400))) / 1000
+            self.adb.agendar(self.adb.preencher, campo, texto, atraso, resumo, avancar)
+            return
+        passos = self.passos_ativos() if gravacao else None
+        if self.cfg["modo"] == "digitar":
+            self.adb.agendar(self.adb.digitar, texto, enter, resumo, passos)
+        else:
+            self.copiar(texto)
+            atraso = max(0, int(self.cfg.get("atraso_colar_ms", 400))) / 1000
+            self.adb.agendar(self.adb.colar, enter, atraso, resumo, passos)
+
+    # --- envio
+
+    def enviar_indice(self, i):
+        if 0 <= i < len(self.textos):
+            self.enviar(i)
+
+    def enviar(self, i):
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes de enviar.", "erro")
+            return
+        item = self.textos[i]
+        self.piscar(i)
+        self.enviar_texto(expandir(item["texto"]), enter=item.get("enter", False))
+
+    def copiar(self, texto):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(texto)
+        self.root.update()
+
+    def botao_colar(self):
+        if self.cfg["modo"] == "digitar":  # jogo que bloqueia colar: digita o que está copiado no PC
+            try:
+                texto = self.root.clipboard_get()
+            except tk.TclError:
+                texto = ""
+            if not texto.strip():
+                self.status("Não há texto copiado no PC para digitar.", "erro")
+                return
+            self.enviar_texto(texto)
+            return
+        passos = self.passos_ativos()
+        self.adb.agendar(lambda: (self.adb.parar.clear(), self.adb.antes_do_texto(passos),
+                                  self.adb.tecla(KEYCODE_PASTE),
+                                  self.adb.avisar("Colar enviado.")))
+
+    def botao_enter(self):
+        self.adb.agendar(lambda: (self.adb.tecla(KEYCODE_ENTER), self.adb.avisar("Enter enviado.")))
+
+    # --- opções
+
+    def mudar_fonte(self, delta):
+        self.cfg["fonte"] = max(11, min(36, self.cfg["fonte"] + delta))
+        self.salvar()
+        self.construir()
+
+    def mudar_tema(self):
+        self.cfg["tema"] = self.var_tema.get()
+        self.salvar()
+        self.construir()
+
+    def mudar_modo(self):
+        novo = self.var_modo.get()
+        if novo == self.cfg["modo"]:
+            return
+        self.cfg["modo"] = novo
+        if novo == "digitar":
+            self.status("Ativando teclado ADBKeyBoard…")
+            self.adb.agendar(self.adb.ativar_digitar)
+        else:
+            self.adb.agendar(self.adb.restaurar_teclado)
+            self.status("Modo Colar ativo.")
+        self.salvar()
+        self.construir()
+
+    def novo_menu(self):
+        t = self.t
+        return tk.Menu(self.root, tearoff=0, font=self.fonte(-2), bg=t["surface"], fg=t["text"],
+                       activebackground=t["accent"], activeforeground=t["on_accent"],
+                       selectcolor=t["accent"], bd=1, relief="solid")
+
+    def menu_opcoes(self, widget):
+        m = self.novo_menu()
+        m.add_command(label="Letra maior   A+", command=lambda: self.mudar_fonte(2))
+        m.add_command(label="Letra menor   A−", command=lambda: self.mudar_fonte(-2))
+        m.add_separator()
+        self.var_tema = tk.StringVar(value=self.cfg["tema"])
+        for chave, nome in NOMES_TEMA:
+            m.add_radiobutton(label=f"Tema {nome.lower()}", value=chave, variable=self.var_tema,
+                              command=self.mudar_tema)
+        m.add_separator()
+        self.var_modo = tk.StringVar(value=self.cfg["modo"])
+        m.add_radiobutton(label="Enviar colando", value="colar", variable=self.var_modo,
+                          command=self.mudar_modo)
+        m.add_radiobutton(label="Enviar digitando (ADBKeyBoard)", value="digitar",
+                          variable=self.var_modo, command=self.mudar_modo)
+        m.add_separator()
+        if len(self.avds) > 1:  # mais de um aparelho virtual: escolhe qual ligar
+            sub = self.novo_menu()
+            self.var_avd = tk.StringVar(value=self.cfg.get("avd") or self.avds[0])
+            for avd in self.avds:
+                sub.add_radiobutton(label=avd, value=avd, variable=self.var_avd,
+                                    command=lambda a=avd: self.ligar_emulador(a))
+            m.add_cascade(label="Ligar emulador", menu=sub)
+        else:
+            m.add_command(label="Ligar emulador", command=self.ligar_emulador)
+        apps = self.novo_menu()
+        self.var_app = tk.StringVar(value=self.cfg.get("app_ao_ligar", ""))
+        apps.add_radiobutton(label="Nenhum", value="", variable=self.var_app, command=self.mudar_app_ao_ligar)
+        lista = list(self.apps)
+        if self.cfg.get("app_ao_ligar") and self.cfg["app_ao_ligar"] not in lista:
+            lista.insert(0, self.cfg["app_ao_ligar"])  # escolhido antes, mesmo com o emulador desligado
+        if TIKTOK_STUDIO in lista:  # o Studio é a prioridade: fica no topo
+            lista.remove(TIKTOK_STUDIO)
+            lista.insert(0, TIKTOK_STUDIO)
+        for pacote in lista:
+            apps.add_radiobutton(label=nome_app(pacote), value=pacote, variable=self.var_app,
+                                 command=self.mudar_app_ao_ligar)
+        if not self.apps:
+            apps.add_command(label="(ligue o emulador para ver os apps)", state="disabled")
+        m.add_cascade(label="Abrir ao ligar o emulador", menu=apps)
+        m.add_separator()
+        self.var_pg = tk.BooleanVar(value=bool(self.pg))
+        m.add_checkbutton(label="Painel de gravações (outro lado)", variable=self.var_pg,
+                          command=self.alternar_gravacoes)
+        esperas = self.novo_menu()
+        self.var_espera = tk.IntVar(value=self.cfg["espera_passos_ms"])
+        for ms, rotulo in ESPERAS:
+            esperas.add_radiobutton(label=rotulo, value=ms, variable=self.var_espera,
+                                    command=lambda ms=ms: self.mudar_espera(ms))
+        m.add_cascade(label="Espera mínima entre passos", menu=esperas)
+        m.add_separator()
+        tecla = self.tecla_curtir()
+        m.add_command(label=f"Curtir automático: a cada {self.intervalo_curtir()} s…",
+                      command=self.editar_tempo_curtir)
+        m.add_command(label=("Desligar" if self.auto_id else "Ligar") + " curtir automático"
+                            + (f"   {tecla}" if tecla else ""), command=lambda: self.acionar_acao("curtir"))
+        if self.acoplador:
+            m.add_separator()
+            self.var_acoplar = tk.BooleanVar(value=self.cfg.get("acoplar"))
+            m.add_checkbutton(label="Acoplar ao emulador", variable=self.var_acoplar,
+                              command=self.alternar_acoplar)
+            self.var_lado = tk.StringVar(value=self.cfg["lado"])
+            m.add_radiobutton(label="   do lado direito", value="direita", variable=self.var_lado,
+                              command=self.mudar_lado)
+            m.add_radiobutton(label="   do lado esquerdo", value="esquerda", variable=self.var_lado,
+                              command=self.mudar_lado)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    # --- edição dos textos
+
+    def menu_texto(self, evento, i):
+        item = self.textos[i]
+        m = self.novo_menu()
+        m.add_command(label="Editar", command=lambda: self.editar(i))
+        m.add_command(label="Mudar tecla de atalho", command=lambda: self.editar(i, capturar=True))
+        self.var_enter = tk.BooleanVar(value=item.get("enter", False))
+        m.add_checkbutton(label="Apertar Enter depois", variable=self.var_enter,
+                          command=lambda: self.alternar_enter(i))
+        m.add_separator()
+        if i > 0:
+            m.add_command(label="Mover para cima", command=lambda: self.mover(i, -1))
+        if i < len(self.textos) - 1:
+            m.add_command(label="Mover para baixo", command=lambda: self.mover(i, 1))
+        m.add_separator()
+        m.add_command(label="Apagar", command=lambda: self.apagar(i))
+        m.tk_popup(evento.x_root, evento.y_root)
+
+    def alternar_enter(self, i):
+        self.textos[i]["enter"] = not self.textos[i].get("enter", False)
+        self.salvar()
+        self.construir()
+
+    def mover(self, i, d):
+        j = i + d
+        self.textos[i], self.textos[j] = self.textos[j], self.textos[i]
+        self.aplicar()  # a tecla vai junto com a mensagem
+
+    def apagar(self, i):
+        resumo = self.textos[i]["texto"][:60]
+        if messagebox.askyesno("Apagar", f"Apagar este texto?\n\n{resumo}", parent=self.root):
+            del self.textos[i]
+            self.aplicar()
+
+    def editar(self, i=None, capturar=False):
+        if i is not None:
+            item = self.textos[i]
+        else:
+            item = {"texto": "", "enter": False, "atalho": self.tecla_livre()}
+        t = self.t
+        d = tk.Toplevel(self.root, bg=t["bg"], padx=18, pady=16)
+        d.title("Nova mensagem" if i is None else "Editar mensagem")
+        d.attributes("-topmost", True)
+        d.transient(self.root)
+        d.geometry(f"+{self.root.winfo_rootx() + 10}+{self.root.winfo_rooty() + 40}")  # em cima do painel
+
+        tk.Label(d, text="Nova mensagem" if i is None else "Editar mensagem", font=self.fonte(2, "bold"),
+                 bg=t["bg"], fg=t["text"], anchor="w").pack(fill="x")
+        tk.Label(d, text="Use {saudacao} para Bom dia / Boa tarde / Boa noite.", font=self.fonte(-4),
+                 bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=340).pack(fill="x", pady=(2, 10))
+
+        moldura = tk.Frame(d, bg=t["border"])
+        moldura.pack(fill="both", expand=True)
+        txt = tk.Text(moldura, font=self.fonte(), width=28, height=5, wrap="word", bg=t["input"],
+                      fg=t["text"], insertbackground=t["text"], relief="flat", bd=0, padx=10, pady=8,
+                      highlightthickness=0)
+        txt.insert("1.0", item["texto"])
+        txt.pack(fill="both", expand=True, padx=1, pady=1)
+        txt.bind("<FocusIn>", lambda e: moldura.configure(bg=t["accent"]))
+        txt.bind("<FocusOut>", lambda e: moldura.configure(bg=t["border"]))
+
+        enter_var = tk.BooleanVar(value=item.get("enter", False))
+        tk.Checkbutton(d, text="Apertar Enter depois de enviar", variable=enter_var,
+                       font=self.fonte(-2), bg=t["bg"], fg=t["text"], selectcolor=t["input"],
+                       activebackground=t["bg"], activeforeground=t["text"], bd=0,
+                       highlightthickness=0).pack(anchor="w", pady=(10, 6))
+
+        # --- tecla de atalho
+        atalho = [item.get("atalho")]
+        capturando = [False]
+        linha_tecla = tk.Frame(d, bg=t["bg"])
+        linha_tecla.pack(fill="x")
+        tk.Label(linha_tecla, text="Tecla de atalho", font=self.fonte(-2), bg=t["bg"],
+                 fg=t["text"]).pack(side="left")
+        btn_tecla = self.botao(linha_tecla, "", lambda: iniciar_captura(), "neutro",
+                               fonte=self.fonte(-2, "bold"), padx=12, pady=4)
+        btn_tecla.pack(side="left", padx=(10, 4))
+        self.botao(linha_tecla, "Nenhuma", lambda: limpar_tecla(), "icone",
+                   fonte=self.fonte(-4), padx=6, pady=4).pack(side="left")
+        aviso = tk.Label(d, text="", font=self.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w",
+                         justify="left", wraplength=340)
+        aviso.pack(fill="x", pady=(4, 12))
+
+        def mostrar_tecla():
+            btn_tecla.label.configure(text=atalho[0]["nome"] if atalho[0] else "Clique para escolher")
+
+        def iniciar_captura():
+            capturando[0] = True
+            self.parar_atalhos()  # senão apertar F1 aqui enviaria a mensagem do F1
+            btn_tecla.label.configure(text="Aperte a tecla…")
+            aviso.configure(text="Aperte a tecla ou combinação (ex.: F5, Num 1, Ctrl+1). Esc cancela.",
+                            fg=t["muted"])
+            d.focus_force()
+
+        def terminar_captura():
+            capturando[0] = False
+            self.registrar_atalhos()
+            mostrar_tecla()
+
+        def limpar_tecla():
+            atalho[0] = None
+            aviso.configure(text="Esta mensagem vai ficar sem tecla (só clique).", fg=t["muted"])
+            if capturando[0]:
+                terminar_captura()
+            mostrar_tecla()
+
+        def dono_da_tecla(nome):
+            return self.dono_atalho(nome, exceto=("msg", i) if i is not None else None)
+
+        def tecla_apertada(e):
+            if not capturando[0]:
+                return None
+            if e.keysym == "Escape":
+                aviso.configure(text="")
+                terminar_captura()
+                return "break"
+            novo, erro = atalho_do_evento(e)
+            if erro:
+                aviso.configure(text=erro, fg=t["erro"])
+            elif novo:
+                atalho[0] = novo
+                dono = dono_da_tecla(novo["nome"])
+                aviso.configure(fg=t["muted"], text=(
+                    f"{novo['nome']} estava {self.descrever_dono(dono)}. Ao salvar, ela fica sem tecla."
+                    if dono is not None else f"Tecla escolhida: {novo['nome']}."))
+                terminar_captura()
+            return "break"
+
+        mostrar_tecla()
+        d.bind("<KeyPress>", tecla_apertada)
+        def ao_fechar(e):
+            if e.widget is d and capturando[0]:  # fechou no meio da escolha: religa os atalhos
+                capturando[0] = False
+                self.registrar_atalhos()
+        d.bind("<Destroy>", ao_fechar)
+
+        def salvar(e=None):
+            if capturando[0] and e is not None:  # Ctrl+Enter durante a captura vira a tecla
+                return tecla_apertada(e)
+            novo = txt.get("1.0", "end-1c").strip()
+            if not novo:
+                messagebox.showwarning("Mensagem vazia", "Escreva alguma coisa.", parent=d)
+                return "break"
+            if atalho[0]:
+                dono = dono_da_tecla(atalho[0]["nome"])
+                if dono is not None:
+                    self.tirar_atalho(dono)
+            registro = {"texto": novo, "enter": enter_var.get(), "atalho": atalho[0]}
+            if i is None:
+                self.textos.append(registro)
+            else:
+                self.textos[i] = registro
+            d.destroy()
+            self.aplicar()
+            return "break"
+
+        def esc(e):
+            if capturando[0]:
+                return tecla_apertada(e)
+            d.destroy()
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        self.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        self.botao(linha, "Salvar", salvar, "primario", fonte=self.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        d.bind("<Control-Return>", salvar)
+        d.bind("<Escape>", esc)
+        d.grab_set()
+        txt.focus_set()
+        if capturar:
+            d.after(150, iniciar_captura)
+
+    # --- componentes
+
+    def botao(self, pai, texto, comando, estilo="neutro", fonte=None, **extra):
+        """Botão plano com borda fina e efeito ao passar o mouse."""
+        t = self.t
+        bg, fg, hv, borda = {
+            "neutro": (t["surface"], t["text"], t["hover"], t["border"]),
+            "primario": (t["accent"], t["on_accent"], t["accent_hover"], t["accent"]),
+            "icone": (t["bg"], t["muted"], t["hover"], t["bg"]),
+        }[estilo]
+        caixa = tk.Frame(pai, bg=borda)
+        lbl = tk.Label(caixa, text=texto, bg=bg, fg=fg, font=fonte or self.fonte(-1), cursor="hand2",
+                       padx=extra.pop("padx", 12), pady=extra.pop("pady", 6), **extra)
+        lbl.pack(fill="both", expand=True, padx=1, pady=1)
+        lbl.cor_normal = bg
+        lbl.bind("<Enter>", lambda e: lbl.configure(bg=hv))
+        lbl.bind("<Leave>", lambda e: lbl.configure(bg=lbl.cor_normal))
+        lbl.bind("<Button-1>", lambda e: comando())
+        caixa.label = lbl
+        return caixa
+
+    def cartao(self, pai, i, item):
+        t = self.t
+        borda = tk.Frame(pai, bg=t["border"])
+        borda.pack(fill="x", pady=(0, 8))
+        corpo = tk.Frame(borda, bg=t["surface"], padx=12, pady=12, cursor="hand2")
+        corpo.pack(fill="both", padx=1, pady=1)
+        superficie = [corpo]
+
+        if item.get("atalho"):
+            tk.Label(corpo, text=item["atalho"]["nome"], font=self.fonte(-4, "bold"), bg=t["badge_bg"],
+                     fg=t["badge_fg"], padx=6, pady=2, cursor="hand2").pack(side="left", anchor="n",
+                                                                            padx=(0, 12), pady=(2, 0))
+        if item.get("enter"):
+            enter = tk.Label(corpo, text="⏎", font=self.fonte(-2), bg=t["surface"], fg=t["muted"],
+                             cursor="hand2")
+            enter.pack(side="right", anchor="n", padx=(8, 0))
+            superficie.append(enter)
+        texto = tk.Label(corpo, text=expandir(item["texto"]), font=self.fonte(), bg=t["surface"],
+                         fg=t["text"], justify="left", anchor="w", wraplength=240, cursor="hand2")
+        texto.pack(side="left", fill="x", expand=True)
+        superficie.append(texto)
+
+        todos = list(corpo.winfo_children()) + [corpo]
+
+        def pintar(cor):
+            for w in superficie:
+                w.configure(bg=cor)
+
+        def sair(e):
+            if self.root.winfo_containing(e.x_root, e.y_root) not in todos:
+                pintar(t["surface"])
+
+        for w in todos:
+            w.bind("<Enter>", lambda e: pintar(t["hover"]))
+            w.bind("<Leave>", sair)
+            w.bind("<Button-1>", lambda e, i=i: self.enviar(i))
+            w.bind("<Button-3>", lambda e, i=i: self.menu_texto(e, i))
+            w.bind("<Button-2>", lambda e, i=i: self.menu_texto(e, i))  # macOS
+        self.cartoes.append((pintar, texto))
+
+    def piscar(self, i):
+        if i < len(self.cartoes):
+            pintar = self.cartoes[i][0]
+            pintar(self.t["flash"])
+            self.root.after(350, lambda: pintar(self.t["surface"]))
+
+    # --- montagem da interface
+
+    def construir(self):
+        for w in self.root.winfo_children():
+            if not isinstance(w, (tk.Toplevel, tk.Menu)):
+                w.destroy()
+        self.cartoes = []
+        t = self.t
+        self.root.configure(bg=t["bg"])
+
+        # Cabeçalho
+        cab = tk.Frame(self.root, bg=t["bg"])
+        cab.pack(fill="x", padx=14, pady=(12, 0))
+        tk.Label(cab, text="Mensagens", font=self.fonte(3, "bold"), bg=t["bg"],
+                 fg=t["text"]).pack(side="left")
+        engrenagem = self.botao(cab, "⚙", lambda: self.menu_opcoes(engrenagem), "icone",
+                                fonte=self.fonte(2), padx=8, pady=0)
+        engrenagem.pack(side="right")
+        self.pilula = None
+        if WINDOWS:
+            self.pilula = self.botao(cab, "", self.alternar_acoplar, "neutro", fonte=self.fonte(-5),
+                                     padx=8, pady=2)
+            self.pilula.pack(side="right", padx=(0, 6))
+        # Botão do curtir automático: clique liga/desliga, botão direito muda o tempo
+        self.btn_curtir = self.botao(cab, "", lambda: self.acionar_acao("curtir"), "neutro",
+                                     fonte=self.fonte(-5), padx=8, pady=2)
+        self.btn_curtir.pack(side="right", padx=(0, 6))
+        self.btn_curtir.label.bind("<Button-3>", lambda e: self.editar_tempo_curtir())
+        modo = "colando" if self.cfg["modo"] == "colar" else "digitando (ADBKeyBoard)"
+        if self.passos_ativos():
+            modo = modo.replace(" (ADBKeyBoard)", "") + " · " + self.cfg["gravacao_ativa"][1]
+        tk.Label(self.root, text=f"Clique ou aperte a tecla · {modo}",
+                 font=self.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", padx=14,
+                                                                                 pady=(2, 10))
+        # Botão grande para ligar o emulador (só aparece sem emulador aberto; ver atualizar_botao_ligar)
+        self.btn_ligar = self.botao(self.root, "", self.ligar_emulador, "primario",
+                                    fonte=self.fonte(0, "bold"), pady=10)
+        self.btn_ligar.visivel = False
+
+        # Rodapé: status + ações (empacotados antes da lista para nunca sumirem)
+        barra = tk.Frame(self.root, bg=t["bg"])
+        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        self.lbl_ponto = tk.Label(barra, text="●", font=self.fonte(-6), bg=t["bg"])
+        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
+        self.lbl_status = tk.Label(barra, font=self.fonte(-5), bg=t["bg"], anchor="w", justify="left",
+                                   wraplength=320)
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        acoes = tk.Frame(self.root, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1, 2), weight=1, uniform="a")
+        self.botao(acoes, "Colar", self.botao_colar, pady=8).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.botao(acoes, "Enter ⏎", self.botao_enter, pady=8).grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.botao(acoes, "+ Nova", lambda: self.editar(None), "primario",
+                   fonte=self.fonte(-1, "bold"), pady=8).grid(row=0, column=2, sticky="ew")
+        reset = self.botao(self.root, "♻ Limpar / reinstalar TikTok ▾", lambda: self.menu_resetar(reset),
+                           fonte=self.fonte(-3), pady=5)
+        reset.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
+        # Proxy do emulador: clique troca para o próximo; ▾ abre as outras opções
+        linha_proxy = tk.Frame(self.root, bg=t["bg"])
+        linha_proxy.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
+        linha_proxy.columnconfigure(0, weight=1)
+        self.btn_proxy = self.botao(linha_proxy, "", self.trocar_proxy, fonte=self.fonte(-3), pady=5)
+        self.btn_proxy.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.btn_proxy.label.bind("<Button-3>", lambda e: self.menu_proxy(self.btn_proxy))
+        seta = self.botao(linha_proxy, "▾", lambda: self.menu_proxy(seta), fonte=self.fonte(-3), padx=10, pady=5)
+        seta.grid(row=0, column=1, sticky="ns")
+        self.atualizar_botao_proxy()
+
+        # Cronômetro do curtir automático (aparece só ligado; ver mostrar_barra_auto)
+        self.barra_auto = tk.Frame(self.root, bg=t["border"])
+        dentro = tk.Frame(self.barra_auto, bg=t["flash"])
+        dentro.pack(fill="both", expand=True, padx=1, pady=1)
+        self.lbl_auto = tk.Label(dentro, font=self.fonte(-3, "bold"), bg=t["flash"], fg=t["text"], anchor="w",
+                                 cursor="hand2", padx=8, pady=6)
+        self.lbl_auto.pack(side="left", fill="x", expand=True)
+        self.lbl_auto.bind("<Button-1>", lambda e: self.editar_tempo_curtir())
+        self.botao(dentro, "Parar", self.parar_curtir_auto, fonte=self.fonte(-4), padx=8, pady=2).pack(
+            side="right", padx=6, pady=4)
+        self.botao(dentro, "Tempo", self.editar_tempo_curtir, fonte=self.fonte(-4), padx=8, pady=2).pack(
+            side="right", pady=4)
+        self.sep_rodape = tk.Frame(self.root, bg=t["border"], height=1)
+        self.sep_rodape.pack(side="bottom", fill="x")
+        self.mostrar_barra_auto()
+
+        # Lista rolável de cartões
+        def largura(w):
+            sobra = int(self.cfg["fonte"] * 4.5) + 50
+            for _, lbl in self.cartoes:
+                lbl.configure(wraplength=max(80, w - sobra))
+            self.lbl_status.configure(wraplength=max(100, w - 30))
+            if self.lbl_dica:
+                self.lbl_dica.configure(wraplength=max(100, w - 20))
+
+        self.lbl_dica = None
+        lista = self.lista_rolavel(self.root, largura)
+        self.area_lista = lista.master.master  # moldura da lista: o botão Ligar entra antes dela
+        self.atualizar_botao_ligar()
+
+        if not self.textos:
+            tk.Label(lista, text="Nenhuma mensagem ainda", font=self.fonte(0, "bold"), bg=t["bg"],
+                     fg=t["text"]).pack(pady=(40, 4))
+            tk.Label(lista, text="Clique em + Nova para criar a primeira.", font=self.fonte(-3),
+                     bg=t["bg"], fg=t["muted"]).pack()
+        for i, item in enumerate(self.textos):
+            self.cartao(lista, i, item)
+        if self.textos:
+            self.lbl_dica = tk.Label(lista, text="Botão direito numa mensagem: editar, mudar a tecla, mover ou apagar.",
+                                     font=self.fonte(-6), bg=t["bg"], fg=t["muted"], justify="left",
+                                     anchor="w", wraplength=300)
+            self.lbl_dica.pack(fill="x", pady=(2, 8))
+
+        self.status(self.status_txt, self.status_tipo)
+        if self.pg:
+            self.pg.construir()
+
+    # --- saída
+
+    def fechar(self):
+        registrar("painel fechado normalmente")
+        self.desconectar_email()
+        if self.pg:
+            self.pg.fechar()
+        self.adb.parar.set()
+        self.cfg["geometria"] = self.root.geometry()
+        self.salvar()
+        self.parar_atalhos()
+        if self.cfg["modo"] == "digitar" and self.cfg.get("ime_anterior"):
+            try:  # devolve o teclado normal ao emulador
+                self.adb.restaurar_teclado(timeout=5)
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+# ---------------------------------------------------------------- janela de gravações
+
+ABAS = (("gravacoes", "Gravações"), ("emails", "E-mails"), ("senhas", "Senhas"),
+        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"))
+DICAS_ABA = {
+    "gravacoes": "Clique numa gravação para usá-la antes das mensagens. ▶ faz o replay.",
+    "emails": "Colar e-mail, Colar código ou clique num e-mail para colar no emulador.",
+    "senhas": "Gerar nova cria uma senha. Clique numa senha para colar no emulador.",
+    "contas": "Guarde o e-mail e a senha de cada conta criada. Os botões colam no emulador.",
+    "bio": "Clique numa frase para colar no emulador. Sortear escolhe uma para você.",
+    "fotos": "Clique numa foto para mandá-la à galeria do emulador.",
+}
+
+
+class PainelGravacoes:
+    """Janela do outro lado do emulador: gravações de passos organizadas em pastas.
+
+    Cada gravação é um arquivo gravacoes/<pasta>/<nome>.json. A gravação "em uso" roda antes de
+    cada mensagem do painel principal.
+    """
+
+    def __init__(self, painel):
+        self.p = painel
+        self.win = tk.Toplevel(painel.root)
+        self.win.title("Gravações e e-mails")
+        self.win.attributes("-topmost", True)
+        self.win.minsize(240, 320)
+        geo = painel.cfg.get("geometria_gravacoes")
+        if not geo:  # primeira vez: ao lado do painel de mensagens, sem ficar por cima
+            r = painel.root
+            r.update_idletasks()
+            x = r.winfo_x() - 306
+            if x < 0:
+                x = r.winfo_x() + r.winfo_width() + 16
+            geo = f"300x{max(320, r.winfo_height())}+{x}+{r.winfo_y()}"
+        m = re.match(r"(\d+)x(.*)", geo)
+        if m and int(m.group(1)) < 280:  # larguras apertadas demais de versões anteriores
+            geo = "300x" + m.group(2)
+        try:
+            self.win.geometry(geo)
+        except tk.TclError:
+            self.win.geometry("300x600")
+        self.win.protocol("WM_DELETE_WINDOW", painel.esconder_gravacoes)
+        self.win.bind("<KeyPress>", painel.tecla_local)
+        self.gravacao = None   # threading.Event (com os passos) enquanto grava
+        self.repetindo = None  # [pasta, nome] em replay
+        ativa = painel.cfg.get("gravacao_ativa")
+        self.pasta_sel = ativa[0] if ativa else PASTA_PADRAO  # onde entram as gravações novas
+        self.status_txt = DICAS_ABA.get(painel.cfg.get("aba_direita"), DICAS_ABA["gravacoes"])
+        self.status_tipo = "info"
+        self.descricoes = []
+        self.contas_abertas = set()   # contas de e-mail com as mensagens à mostra
+        self.mostrar_ocultos = False  # aba E-mails: mostra as contas escondidas
+        self.senhas_visiveis = set()  # aba Contas: índices com a senha à mostra
+        self.miniaturas = {}          # aba Fotos: caminho -> (data do arquivo, PhotoImage)
+        self.gerando_fotos = False
+        self.construido_em = 0.0
+        self.construir()
+
+    @property
+    def cfg(self):
+        return self.p.cfg
+
+    @property
+    def assist(self):
+        return self.p.assist
+
+    @assist.setter
+    def assist(self, valor):
+        self.p.assist = valor
+
+    def mudou(self):
+        """Depois de criar, mover, renomear ou apagar gravações: registra as teclas e redesenha tudo."""
+        self.p.registrar_atalhos()
+        self.p.construir()
+
+    def status(self, texto, tipo="info"):
+        self.status_txt, self.status_tipo = texto, tipo
+        if getattr(self, "lbl_status", None) and self.lbl_status.winfo_exists():
+            t = self.p.t
+            cor = {"ok": t["ok"], "erro": t["erro"]}.get(tipo, t["muted"])
+            self.lbl_status.configure(text=texto, fg=t["erro"] if tipo == "erro" else t["muted"])
+            self.lbl_ponto.configure(fg=cor)
+
+    def fechar(self):
+        self.parar_gravacao()
+        if self.repetindo:
+            self.p.adb.parar.set()
+        try:
+            self.cfg["geometria_gravacoes"] = self.win.geometry()
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def mensagem(self, msg):
+        """Mensagens das threads do adb sobre gravação e replay."""
+        tipo = msg[0]
+        if tipo == "grav_pronto" and self.gravacao:
+            self.gravacao.pronto = True
+            self.construir()
+            self.mostrar_gravacao()
+        elif tipo == "grav_toque":
+            self.gravou({"x": msg[1], "y": msg[2]}, msg[3])
+        elif tipo == "grav_tecla":
+            self.gravou({"tecla": msg[1]}, msg[2])
+        elif tipo == "grav_erro":
+            self.parar_gravacao()
+            self.construir()
+            self.status(msg[1], "erro")
+        elif tipo == "replay_fim":
+            nome = self.repetindo[1] if self.repetindo else ""
+            self.repetindo = None
+            self.construir()
+            if msg[1]:
+                self.status("Replay interrompido.")
+            elif self.p.status_tipo != "erro":
+                self.status(f"Replay de {nome} terminado.", "ok")
+
+    # --- usar, repetir
+
+    def usar(self, pasta, nome):
+        if self.cfg.get("gravacao_ativa") == [pasta, nome]:
+            self.cfg["gravacao_ativa"] = None
+            msg = f"{nome} não está mais em uso: as mensagens vão direto para a caixa em foco."
+        else:
+            self.cfg["gravacao_ativa"] = [pasta, nome]
+            msg = f"Em uso: {nome}. Ela roda antes de cada mensagem."
+        self.pasta_sel = pasta
+        self.p.salvar()
+        self.mudou()  # o subtítulo das mensagens mostra a gravação em uso
+        self.status(msg, "ok")
+
+    def ler(self, pasta, nome):
+        try:
+            return ler_passos(arquivo_gravacao(pasta, nome))
+        except (OSError, ValueError) as e:
+            self.status(f"Não consegui ler {nome}: {e}", "erro")
+            return None
+
+    def repetir(self, pasta, nome):
+        if self.repetindo:
+            self.p.adb.parar.set()
+            self.status("Parando…")
+            return
+        if self.gravacao:
+            self.status("Termine a gravação antes do replay.", "erro")
+            return
+        passos = self.ler(pasta, nome)
+        if not passos:
+            return
+        self.repetindo = [pasta, nome]
+        self.construir()
+        self.status(f"Replay de {nome}: {descrever_passos(passos)} (sem enviar texto)…")
+        self.p.adb.agendar(self.p.adb.repetir_passos, passos)
+
+    def testar(self, pasta, nome):
+        passos = self.ler(pasta, nome)
+        if passos:
+            self.status(f"Testando {nome} até a caixa…")
+            self.p.adb.agendar(self.p.adb.testar_passos, passos)
+
+    # --- gravar
+
+    def botao_gravar(self, pasta=None):
+        if self.repetindo:
+            self.status("Espere o replay terminar (ou clique em ■).", "erro")
+            return
+        if self.gravacao:  # clicou de novo: cancela
+            self.parar_gravacao()
+            self.construir()
+            self.status("Gravação cancelada.")
+            return
+        if pasta:
+            self.pasta_sel = pasta
+        g = threading.Event()
+        g.proc, g.pronto, g.passos, g.ultimo = None, False, [], None
+        self.gravacao = g
+        self.construir()
+        self.mostrar_gravacao()
+        threading.Thread(target=self.p.adb.gravar_toques, args=(g,), daemon=True).start()
+
+    def parar_gravacao(self):
+        g, self.gravacao = self.gravacao, None
+        if g:
+            g.set()
+            if g.proc:
+                g.proc.kill()
+
+    def mostrar_gravacao(self):
+        g = self.gravacao
+        if not g.pronto:
+            self.status("Preparando… espere aparecer \"Gravando\".")
+        elif not g.passos:
+            self.status("Gravando. Faça no emulador o caminho até a caixa de texto do jogo "
+                        "(toques e o botão Voltar). Depois clique em \"Texto aqui\".")
+        else:
+            dica = ("Continue (ex.: botão Enviar) ou clique em Concluir." if any(p.get("texto") for p in g.passos)
+                    else "Na caixa de texto, clique em \"Texto aqui\".")
+            self.status(f"{descrever_passos(g.passos)}\n{dica}")
+
+    def gravou(self, passo, t):
+        g = self.gravacao
+        if not g:
+            return
+        if "x" in passo and g.passos and "x" in g.passos[-1] and g.ultimo and t - g.ultimo < 0.25:
+            return  # rajada de toques colados (ninguém toca tão rápido): conta como um só
+        passo["espera_ms"] = 0 if g.ultimo is None else int((t - g.ultimo) * 1000)
+        g.ultimo = t
+        g.passos.append(passo)
+        self.mostrar_gravacao()
+
+    def texto_aqui(self):
+        g = self.gravacao
+        if not g:
+            return
+        if any(p.get("texto") for p in g.passos):
+            self.status("O ponto do texto já foi marcado. Continue ou clique em Concluir.", "erro")
+            return
+        g.passos.append({"texto": True})
+        g.ultimo = time.monotonic()
+        self.mostrar_gravacao()
+
+    def desfazer(self):
+        g = self.gravacao
+        if g and g.passos:
+            g.passos.pop()
+            g.ultimo = time.monotonic()
+            self.mostrar_gravacao()
+
+    def concluir(self):
+        g = self.gravacao
+        if not g:
+            return
+        passos = list(g.passos)
+        if not any("x" in p or "tecla" in p for p in passos):
+            self.status("Nenhum toque gravado ainda. Toque na tela do emulador ou cancele.", "erro")
+            return
+        if not any(p.get("texto") for p in passos):
+            passos.append({"texto": True})  # sem marcar: o texto entra depois do último toque
+        self.parar_gravacao()
+        self.construir()
+        pastas = [pasta for pasta, _ in listar_gravacoes()]
+        if self.pasta_sel not in pastas:
+            self.pasta_sel = PASTA_PADRAO
+
+        def aceitar(nome, pasta):
+            nome = nome_seguro(nome)
+            if not nome:
+                return "Escreva um nome."
+            if os.path.exists(arquivo_gravacao(pasta, nome)):
+                return f"Já existe \"{nome}\" na pasta {pasta}. Escolha outro nome."
+            escrever_passos(arquivo_gravacao(pasta, nome), passos)
+            self.pasta_sel = pasta
+            self.cfg["gravacao_ativa"] = [pasta, nome]
+            self.p.salvar()
+            self.mudou()
+            self.status(f"{nome} salva em {pasta} e em uso: {descrever_passos(passos)}.", "ok")
+
+        self.pedir_nome("Salvar gravação", "Nome da gravação", nome_livre(self.pasta_sel, "Gravação"),
+                        aceitar, pastas=pastas, pasta_inicial=self.pasta_sel, txt_cancelar="Descartar",
+                        ao_cancelar=lambda: self.status("Gravação descartada."))
+
+    # --- pastas e arquivos
+
+    def alternar_pasta(self, pasta):
+        fechadas = self.cfg["pastas_fechadas"]
+        if pasta in fechadas:
+            fechadas.remove(pasta)
+        else:
+            fechadas.append(pasta)
+        self.pasta_sel = pasta
+        self.p.salvar()
+        self.construir()
+
+    def nova_pasta(self):
+        def aceitar(nome, _):
+            nome = nome_seguro(nome)
+            if not nome:
+                return "Escreva um nome."
+            if os.path.exists(os.path.join(DIR_GRAV, nome)):
+                return "Já existe uma pasta com esse nome."
+            os.makedirs(os.path.join(DIR_GRAV, nome))
+            self.pasta_sel = nome
+            self.construir()
+            self.status(f"Pasta {nome} criada. Gravações novas entram nela.", "ok")
+        self.pedir_nome("Nova pasta", "Nome da pasta (ex.: nome do jogo ou do canal)", "", aceitar)
+
+    def renomear_pasta(self, pasta):
+        def aceitar(nome, _):
+            nome = nome_seguro(nome)
+            if not nome:
+                return "Escreva um nome."
+            if nome == pasta:
+                return None
+            if os.path.exists(os.path.join(DIR_GRAV, nome)):
+                return "Já existe uma pasta com esse nome."
+            os.rename(os.path.join(DIR_GRAV, pasta), os.path.join(DIR_GRAV, nome))
+            ativa = self.cfg.get("gravacao_ativa")
+            if ativa and ativa[0] == pasta:
+                self.cfg["gravacao_ativa"] = [nome, ativa[1]]
+            if pasta in self.cfg["pastas_fechadas"]:
+                self.cfg["pastas_fechadas"].remove(pasta)
+                self.cfg["pastas_fechadas"].append(nome)
+            if self.pasta_sel == pasta:
+                self.pasta_sel = nome
+            self.p.salvar()
+            self.mudou()
+            self.status(f"Pasta renomeada para {nome}.", "ok")
+        self.pedir_nome("Renomear pasta", "Novo nome da pasta", pasta, aceitar)
+
+    def apagar_pasta(self, pasta, nomes):
+        aviso = (f"Apagar a pasta {pasta} e as {len(nomes)} gravações dentro dela?" if nomes
+                 else f"Apagar a pasta vazia {pasta}?")
+        if not messagebox.askyesno("Apagar pasta", aviso, parent=self.win):
+            return
+        try:
+            shutil.rmtree(os.path.join(DIR_GRAV, pasta))
+        except OSError as e:
+            self.status(f"Não consegui apagar a pasta: {e}", "erro")
+            return
+        ativa = self.cfg.get("gravacao_ativa")
+        if ativa and ativa[0] == pasta:
+            self.cfg["gravacao_ativa"] = None
+        if self.pasta_sel == pasta:
+            self.pasta_sel = PASTA_PADRAO
+        self.p.salvar()
+        self.mudou()
+        self.status(f"Pasta {pasta} apagada.")
+
+    def renomear(self, pasta, nome):
+        def aceitar(novo, _):
+            novo = nome_seguro(novo)
+            if not novo:
+                return "Escreva um nome."
+            if novo == nome:
+                return None
+            if os.path.exists(arquivo_gravacao(pasta, novo)):
+                return "Já existe uma gravação com esse nome nesta pasta."
+            os.replace(arquivo_gravacao(pasta, nome), arquivo_gravacao(pasta, novo))
+            if self.cfg.get("gravacao_ativa") == [pasta, nome]:
+                self.cfg["gravacao_ativa"] = [pasta, novo]
+            self.p.salvar()
+            self.mudou()
+            self.status(f"Renomeada para {novo}.", "ok")
+        self.pedir_nome("Renomear gravação", "Novo nome", nome, aceitar)
+
+    def mover(self, pasta, nome, destino):
+        if os.path.exists(arquivo_gravacao(destino, nome)):
+            self.status(f"Já existe \"{nome}\" em {destino}. Renomeie antes de mover.", "erro")
+            return
+        try:
+            os.replace(arquivo_gravacao(pasta, nome), arquivo_gravacao(destino, nome))
+        except OSError as e:
+            self.status(f"Não consegui mover: {e}", "erro")
+            return
+        if self.cfg.get("gravacao_ativa") == [pasta, nome]:
+            self.cfg["gravacao_ativa"] = [destino, nome]
+        self.p.salvar()
+        self.mudou()
+        self.status(f"{nome} movida para {destino}.", "ok")
+
+    def duplicar(self, pasta, nome):
+        novo = nome_livre(pasta, nome)
+        try:
+            g = ler_gravacao(arquivo_gravacao(pasta, nome))
+            escrever_passos(arquivo_gravacao(pasta, novo), g["passos"], None, g["acao"])
+        except (OSError, ValueError) as e:
+            self.status(f"Não consegui duplicar: {e}", "erro")
+            return
+        self.construir()
+        self.status(f"Cópia criada: {novo}.", "ok")
+
+    def apagar(self, pasta, nome):
+        if not messagebox.askyesno("Apagar gravação", f"Apagar a gravação {nome}?", parent=self.win):
+            return
+        try:
+            os.remove(arquivo_gravacao(pasta, nome))
+        except OSError as e:
+            self.status(f"Não consegui apagar: {e}", "erro")
+            return
+        if self.cfg.get("gravacao_ativa") == [pasta, nome]:
+            self.cfg["gravacao_ativa"] = None
+        self.p.salvar()
+        self.mudou()
+        self.status(f"{nome} apagada.")
+
+    def exportar(self, pasta, nome):
+        caminho = filedialog.asksaveasfilename(
+            parent=self.win, title="Exportar gravação", initialfile=nome + ".json", defaultextension=".json",
+            filetypes=[("Gravação de passos", "*.json"), ("Todos os arquivos", "*.*")])
+        if not caminho:
+            return
+        try:
+            shutil.copyfile(arquivo_gravacao(pasta, nome), caminho)
+        except OSError as e:
+            self.status(f"Não consegui exportar: {e}", "erro")
+            return
+        self.status(f"Cópia salva em {os.path.basename(caminho)}.", "ok")
+
+    def importar(self):
+        caminhos = filedialog.askopenfilenames(
+            parent=self.win, title="Importar gravações",
+            filetypes=[("Gravação de passos", "*.json"), ("Todos os arquivos", "*.*")])
+        if not caminhos:
+            return
+        pastas = [pasta for pasta, _ in listar_gravacoes()]
+        destino = self.pasta_sel if self.pasta_sel in pastas else PASTA_PADRAO
+        ok, ruins = [], []
+        for caminho in caminhos:
+            try:
+                passos = ler_passos(caminho)
+                nome = nome_livre(destino, nome_seguro(os.path.splitext(os.path.basename(caminho))[0]) or "Gravação")
+                escrever_passos(arquivo_gravacao(destino, nome), passos)
+                ok.append(nome)
+            except (OSError, ValueError):
+                ruins.append(os.path.basename(caminho))
+        self.construir()
+        if ruins:
+            self.status(f"Importadas em {destino}: {len(ok)}. Não são gravações: {', '.join(ruins)}.", "erro")
+        else:
+            self.status(f"Importadas em {destino}: {', '.join(ok)}.", "ok")
+
+    def abrir_pasta(self):
+        listar_gravacoes()  # garante que a pasta existe
+        try:
+            if WINDOWS:
+                os.startfile(DIR_GRAV)
+            else:
+                subprocess.Popen(["xdg-open", DIR_GRAV])
+        except OSError as e:
+            self.status(f"Não consegui abrir a pasta: {e}", "erro")
+
+    # --- aba de e-mails
+
+    def mudar_aba(self, aba):
+        if self.gravacao and aba != "gravacoes":
+            self.status("Termine ou cancele a gravação antes de trocar de aba.", "erro")
+            return
+        if aba != self.cfg.get("aba_direita"):  # dica da aba nova no rodapé
+            self.status_txt, self.status_tipo = DICAS_ABA[aba], "info"
+        self.cfg["aba_direita"] = aba
+        self.p.salvar()
+        self.construir()
+
+    def emails_atualizados(self, mudou):
+        """Chegou /status (ou erro) da API: redesenha a aba se ela estiver à mostra."""
+        if self.gravacao or not self.win.winfo_exists():
+            return
+        if self.cfg.get("aba_direita") == "contas" and self.assist and mudou:  # pode ter chegado o código
+            if self.assist["passo"] == "codigo" and self.p.ultimo_codigo(self.assist["email"] or None,
+                                                                          self.assist["ignorar"]):
+                self.status_txt, self.status_tipo = "O código chegou! Toque no campo do código e cole.", "ok"
+            self.construir()
+            return
+        if self.cfg.get("aba_direita") != "emails":
+            return
+        if mudou or time.monotonic() - self.construido_em > 60:  # refaz os "há X min" de vez em quando
+            self.construir()
+        elif getattr(self, "lbl_email_sub", None) and self.lbl_email_sub.winfo_exists():
+            self.lbl_email_sub.configure(text=self.texto_estado_email(),
+                                         fg=self.p.t["muted"] if self.p.email_ok else self.p.t["erro"])
+
+    def texto_estado_email(self):
+        d = self.p.email_dados
+        dominio = ""
+        if d:
+            dominio = d.get("dominio") or (d["contas"][0].get("email", "").split("@")[-1] if d["contas"] else "")
+        partes = [f"@{dominio}" if dominio else "", self.p.email_estado]
+        return " · ".join(x for x in partes if x)
+
+    def colar(self, texto, resumo, direto=False):
+        """direto=True: cola no campo em foco sem rodar a gravação em uso (assistente)."""
+        if not texto:
+            return
+        self.p.enviar_texto(texto, resumo, gravacao=not direto)
+        self.status(f"Colando no emulador: {resumo}")
+
+    # --- aba de senhas
+
+    def nova_senha(self):
+        """Gera uma senha que ainda não saiu e guarda no histórico."""
+        historico = self.cfg["senhas"]
+        senha = gerar_senha(listas_senha(self.cfg), {s["senha"] for s in historico}
+                            | {c["senha"] for c in self.cfg["contas"]})
+        historico.insert(0, {"senha": senha, "quando": time.strftime("%d/%m %H:%M")})
+        del historico[MAX_SENHAS:]
+        self.p.salvar()
+        return senha
+
+    def gerar_senha(self):
+        senha = self.nova_senha()
+        self.construir()
+        self.status(f"Senha nova: {senha}. Clique em Colar para mandar ao emulador.", "ok")
+
+    def copiar_senha(self, senha):
+        self.p.copiar(senha)
+        self.status(f"{senha} copiada para a área de transferência do PC.", "ok")
+
+    def menu_senhas(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="Editar nomes, datas e bichos…", command=self.editar_listas)
+        if self.cfg["senhas"]:
+            m.add_command(label="Apagar senhas guardadas", command=self.limpar_senhas)
+        self.menu_teclas(m)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def limpar_senhas(self):
+        if not messagebox.askyesno("Apagar senhas", "Apagar a lista de senhas geradas deste PC?\n\n"
+                                   "Anote antes as que estiver usando em alguma conta.", parent=self.win):
+            return
+        self.cfg["senhas"] = []
+        self.p.salvar()
+        self.construir()
+        self.status("Senhas guardadas apagadas.")
+
+    def editar_listas(self):
+        p, t = self.p, self.p.t
+        listas = listas_senha(self.cfg)
+        d = tk.Toplevel(self.win, bg=t["bg"], padx=18, pady=16)
+        d.title("Listas das senhas")
+        d.attributes("-topmost", True)
+        d.transient(self.win)
+        d.geometry(f"+{self.win.winfo_rootx() + 10}+{self.win.winfo_rooty() + 60}")
+        tk.Label(d, text="Listas das senhas", font=p.fonte(2, "bold"), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x")
+        tk.Label(d, text="Separe por vírgula. Cada senha junta um de cada lista.", font=p.fonte(-4), bg=t["bg"],
+                 fg=t["muted"], anchor="w").pack(fill="x", pady=(2, 6))
+        campos = {}
+        for chave, rotulo in SENHA_PARTES:
+            tk.Label(d, text=rotulo, font=p.fonte(-3, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(
+                fill="x", pady=(6, 2))
+            moldura = tk.Frame(d, bg=t["border"])
+            moldura.pack(fill="x")
+            txt = tk.Text(moldura, font=p.fonte(-2), width=34, height=2, wrap="word", bg=t["input"], fg=t["text"],
+                          insertbackground=t["text"], relief="flat", bd=0, padx=8, pady=6, highlightthickness=0)
+            txt.insert("1.0", ", ".join(listas[chave]))
+            txt.pack(fill="x", padx=1, pady=1)
+            txt.bind("<FocusIn>", lambda e, m=moldura: m.configure(bg=t["accent"]))
+            txt.bind("<FocusOut>", lambda e, m=moldura: m.configure(bg=t["border"]))
+            campos[chave] = txt
+        erro = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w")
+        erro.pack(fill="x", pady=(6, 8))
+
+        def salvar(e=None):
+            novas = {}
+            for chave, rotulo in SENHA_PARTES:
+                itens = [x.strip() for x in re.split(r"[,\n;]", campos[chave].get("1.0", "end")) if x.strip()]
+                if not itens:
+                    erro.configure(text=f"{rotulo}: escreva pelo menos um.")
+                    return "break"
+                novas[chave] = list(dict.fromkeys(itens))  # sem repetidos, na mesma ordem
+            self.cfg["senhas_listas"] = novas
+            self.p.salvar()
+            d.destroy()
+            self.construir()
+            self.status(f"Listas salvas: {total_combinacoes(novas)} combinações.", "ok")
+            return "break"
+
+        def padrao():
+            for chave, _ in SENHA_PARTES:
+                campos[chave].delete("1.0", "end")
+                campos[chave].insert("1.0", ", ".join(SENHA_LISTAS_PADRAO[chave]))
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        p.botao(linha, "Salvar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        p.botao(d, "Voltar às listas padrão", padrao, "icone", fonte=p.fonte(-4), pady=2).pack(fill="x", pady=(6, 0))
+        d.bind("<Control-Return>", salvar)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        return d
+
+    def construir_senhas(self):
+        p, t, w = self.p, self.p.t, self.win
+        listas = listas_senha(self.cfg)
+        historico = self.cfg["senhas"]
+        sub = tk.Label(w, text=f"Nome + data + bicho · {total_combinacoes(listas)} combinações", font=p.fonte(-5),
+                       bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=260)
+        sub.pack(fill="x", padx=14, pady=(2, 8))
+
+        barra = tk.Frame(w, bg=t["bg"])
+        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
+        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
+        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1), weight=1, uniform="s")
+        p.botao(acoes, "Gerar nova", self.gerar_senha, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+            row=0, column=0, columnspan=2, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+
+        # Senha atual em destaque (a última gerada)
+        if historico:
+            atual = historico[0]["senha"]
+            borda = tk.Frame(w, bg=t["accent"])
+            borda.pack(fill="x", padx=14)
+            corpo = tk.Frame(borda, bg=t["surface"], padx=12, pady=10)
+            corpo.pack(fill="both", padx=1, pady=1)
+            tk.Label(corpo, text="Última gerada", font=p.fonte(-5), bg=t["surface"], fg=t["muted"],
+                     anchor="w").pack(fill="x")
+            tk.Label(corpo, text=atual, font=p.fonte(4, "bold"), bg=t["surface"], fg=t["text"],
+                     anchor="w").pack(fill="x", pady=(2, 8))
+            botoes = tk.Frame(corpo, bg=t["surface"])
+            botoes.pack(fill="x")
+            botoes.columnconfigure((0, 1), weight=1, uniform="b")
+            p.botao(botoes, "Colar", lambda: self.colar(atual, f"senha {atual}"), "primario",
+                    fonte=p.fonte(-3, "bold"), pady=5, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            p.botao(botoes, "Copiar", lambda: self.copiar_senha(atual), fonte=p.fonte(-3), pady=5, padx=4).grid(
+                row=0, column=1, sticky="ew")
+            p.botao(botoes, "Guardar com o e-mail…", lambda: self.editar_conta(senha=atual), "icone",
+                    fonte=p.fonte(-5), pady=2, padx=4).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+
+        def largura(lw):
+            for lbl in self.descricoes:
+                lbl.configure(wraplength=max(80, lw - 40))
+            self.lbl_status.configure(wraplength=max(100, lw - 30))
+            sub.configure(wraplength=max(100, lw - 20))
+
+        lista = p.lista_rolavel(w, largura)
+        if not historico:
+            tk.Label(lista, text="Nenhuma senha ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
+                pady=(40, 4))
+            tk.Label(lista, text="Clique em Gerar nova.", font=p.fonte(-3), bg=t["bg"], fg=t["muted"]).pack()
+        elif len(historico) > 1:
+            tk.Label(lista, text="Geradas antes (clique para colar)", font=p.fonte(-3, "bold"), bg=t["bg"],
+                     fg=t["text"], anchor="w").pack(fill="x", pady=(12, 4))
+            for item in historico[1:]:
+                senha = item["senha"]
+                linha = tk.Frame(lista, bg=t["bg"], cursor="hand2")
+                linha.pack(fill="x", pady=1)
+                a = tk.Label(linha, text=senha, font=p.fonte(-2), bg=t["bg"], fg=t["text"], anchor="w",
+                             cursor="hand2")
+                a.pack(side="left")
+                b = tk.Label(linha, text=item.get("quando", ""), font=p.fonte(-6), bg=t["bg"], fg=t["muted"],
+                             cursor="hand2")
+                b.pack(side="right")
+                for wdg in (linha, a, b):
+                    wdg.bind("<Button-1>", lambda e, s=senha: self.colar(s, f"senha {s}"))
+                    wdg.bind("<Button-3>", lambda e, s=senha: self.copiar_senha(s))
+                    wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
+                    wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
+        tk.Label(lista, text="As senhas geradas ficam guardadas neste PC (no textos.json) para você saber qual usou. "
+                 "Botão direito numa senha: copiar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=240).pack(fill="x", pady=(10, 8))
+        self.status(self.status_txt, self.status_tipo)
+
+    # --- partes comuns das abas novas
+
+    def rodape_status(self):
+        p, t = self.p, self.p.t
+        barra = tk.Frame(self.win, bg=t["bg"])
+        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
+        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
+        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    def subtitulo(self, texto):
+        t = self.p.t
+        sub = tk.Label(self.win, text=texto, font=self.p.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w",
+                       justify="left", wraplength=260)
+        sub.pack(fill="x", padx=14, pady=(2, 8))
+        return sub
+
+    def ajuste_largura(self, sub, folga=40):
+        def largura(lw):
+            for lbl in self.descricoes:
+                lbl.configure(wraplength=max(80, lw - folga))
+            self.lbl_status.configure(wraplength=max(100, lw - 30))
+            sub.configure(wraplength=max(100, lw - 20))
+        return largura
+
+    def nota_rodape(self, lista, texto):
+        t = self.p.t
+        lbl = tk.Label(lista, text=texto, font=self.p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
+                       justify="left", wraplength=240)
+        lbl.pack(fill="x", pady=(10, 8))
+        self.descricoes.append(lbl)
+
+    def popup(self, m, widget):
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def dialogo(self, titulo):
+        t = self.p.t
+        d = tk.Toplevel(self.win, bg=t["bg"], padx=18, pady=16)
+        d.title(titulo)
+        d.attributes("-topmost", True)
+        d.transient(self.win)
+        d.geometry(f"+{self.win.winfo_rootx() + 10}+{self.win.winfo_rooty() + 60}")
+        tk.Label(d, text=titulo, font=self.p.fonte(2, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(fill="x")
+        return d
+
+    # --- aba de contas (e-mail + senha de cada conta criada)
+
+    def editar_conta(self, i=None, senha=None):
+        p, t = self.p, self.p.t
+        contas = self.cfg["contas"]
+        if i is not None:
+            atual = dict(contas[i])
+        else:
+            if senha is None:
+                senha = self.cfg["senhas"][0]["senha"] if self.cfg["senhas"] else ""
+            atual = {"email": "", "senha": senha, "onde": "TikTok", "quando": ""}
+        d = self.dialogo("Editar conta" if i is not None else "Guardar conta")
+        tk.Label(d, text="Fica salvo só neste PC.", font=p.fonte(-4), bg=t["bg"], fg=t["muted"],
+                 anchor="w").pack(fill="x")
+        campos = {}
+
+        def campo(chave, rotulo):
+            tk.Label(d, text=rotulo, font=p.fonte(-3, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(
+                fill="x", pady=(10, 2))
+            linha = tk.Frame(d, bg=t["bg"])
+            linha.pack(fill="x")
+            moldura = tk.Frame(linha, bg=t["border"])
+            moldura.pack(side="left", fill="x", expand=True)
+            var = tk.StringVar(value=atual.get(chave, ""))
+            ent = tk.Entry(moldura, textvariable=var, font=p.fonte(-1), width=28, bg=t["input"], fg=t["text"],
+                           insertbackground=t["text"], relief="flat", bd=0, highlightthickness=0)
+            ent.pack(fill="x", padx=1, pady=1, ipady=5, ipadx=6)
+            ent.bind("<FocusIn>", lambda e: moldura.configure(bg=t["accent"]))
+            ent.bind("<FocusOut>", lambda e: moldura.configure(bg=t["border"]))
+            campos[chave] = var
+            return linha, ent
+
+        linha_email, ent_email = campo("email", "E-mail")
+        emails = [c["email"] for c in self.emails_visiveis() if c.get("email")]
+        if emails:  # os e-mails da aba E-mails (sem os escondidos)
+            def escolher_email():
+                m = p.novo_menu()
+                for e in emails:
+                    m.add_command(label=e, command=lambda e=e: campos["email"].set(e))
+                self.popup(m, btn_email)
+            btn_email = p.botao(linha_email, "▾", escolher_email, padx=8, pady=3)
+            btn_email.pack(side="left", fill="y", padx=(4, 0))
+        linha_senha, _ = campo("senha", "Senha")
+
+        def gerar():
+            campos["senha"].set(self.nova_senha())
+        p.botao(linha_senha, "Gerar", gerar, fonte=p.fonte(-3), padx=8, pady=3).pack(side="left", fill="y", padx=(4, 0))
+        campo("onde", "Onde usa (ex.: TikTok)")
+        erro = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w")
+        erro.pack(fill="x", pady=(6, 8))
+
+        def salvar(e=None):
+            novo = {k: campos[k].get().strip() for k in ("email", "senha", "onde")}
+            if not novo["email"] or not novo["senha"]:
+                erro.configure(text="Preencha o e-mail e a senha.")
+                return "break"
+            novo["quando"] = atual.get("quando") or time.strftime("%d/%m/%Y %H:%M")
+            novo["nascimento"] = atual.get("nascimento", "")
+            if i is None:
+                contas.insert(0, novo)
+            else:
+                contas[i] = novo
+            self.senhas_visiveis.clear()
+            if self.cfg.get("aba_direita") != "contas":
+                self.cfg["aba_direita"] = "contas"
+            self.p.salvar()
+            d.destroy()
+            self.construir()
+            self.status(f"Conta guardada: {novo['email']}", "ok")
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        p.botao(linha, "Salvar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        d.bind("<Return>", salvar)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        ent_email.focus_set()
+        return d
+
+    def apagar_conta(self, i):
+        c = self.cfg["contas"][i]
+        if not messagebox.askyesno("Apagar conta", f"Apagar {c['email']} da lista?\n\n"
+                                   "A senha some deste PC. Anote antes se ainda usa a conta.", parent=self.win):
+            return
+        del self.cfg["contas"][i]
+        self.senhas_visiveis.clear()
+        self.p.salvar()
+        self.construir()
+        self.status("Conta apagada da lista.")
+
+    def excluir_contas(self):
+        """Janela para escolher uma ou várias contas e apagar da lista."""
+        p, t = self.p, self.p.t
+        contas = self.cfg["contas"]
+        if not contas:
+            self.status("Não há contas para excluir.")
+            return
+        d = self.dialogo("Excluir contas")
+        tk.Label(d, text="Clique nas contas que quer apagar (pode escolher várias).", font=p.fonte(-4),
+                 bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=320).pack(fill="x", pady=(2, 8))
+        caixa = tk.Frame(d, bg=t["border"])
+        caixa.pack(fill="both", expand=True)
+        lb = tk.Listbox(caixa, selectmode="multiple", font=p.fonte(-3), height=min(12, max(4, len(contas))),
+                        width=42, bg=t["surface"], fg=t["text"], selectbackground=t["accent"],
+                        selectforeground=t["on_accent"], relief="flat", bd=0, highlightthickness=0,
+                        activestyle="none", exportselection=False)
+        barra = tk.Scrollbar(caixa, command=lb.yview)
+        lb.configure(yscrollcommand=barra.set)
+        barra.pack(side="right", fill="y")
+        lb.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+        for c in contas:
+            lb.insert("end", f"{c['email']}  ·  {c.get('onde') or 'Conta'}  ·  {c.get('quando', '')[:10]}")
+        contador = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w")
+        contador.pack(fill="x", pady=(6, 0))
+        rapidos = tk.Frame(d, bg=t["bg"])
+        rapidos.pack(fill="x", pady=(4, 8))
+        btn_excluir = None
+
+        def atualizar(e=None):
+            n = len(lb.curselection())
+            contador.configure(text=f"{n} escolhida{'s' if n != 1 else ''}")
+            if btn_excluir:
+                btn_excluir.label.configure(text=f"Excluir {n}" if n else "Excluir")
+
+        def todas():
+            lb.selection_set(0, "end")
+            atualizar()
+
+        def nenhuma():
+            lb.selection_clear(0, "end")
+            atualizar()
+        p.botao(rapidos, "Todas", todas, fonte=p.fonte(-4), padx=8, pady=2).pack(side="left")
+        p.botao(rapidos, "Nenhuma", nenhuma, fonte=p.fonte(-4), padx=8, pady=2).pack(side="left", padx=(6, 0))
+        lb.bind("<<ListboxSelect>>", atualizar)
+
+        def excluir():
+            escolhidas = [contas[i] for i in lb.curselection()]
+            if not escolhidas:
+                contador.configure(text="Escolha pelo menos uma conta.", fg=t["erro"])
+                return
+            n = len(escolhidas)
+            lista_txt = "\n".join(c["email"] for c in escolhidas[:8]) + (f"\n… e mais {n - 8}" if n > 8 else "")
+            if not messagebox.askyesno("Excluir contas", f"Apagar {n} conta{'s' if n != 1 else ''} da lista?\n\n"
+                                       f"{lista_txt}\n\nAs senhas somem deste PC. Anote antes se ainda usa.",
+                                       parent=d):
+                return
+            self.cfg["contas"] = [c for c in contas if not any(c is x for x in escolhidas)]
+            if self.assist and any(self.assist["conta"] is x for x in escolhidas):
+                self.assist["conta"] = None
+            self.senhas_visiveis.clear()
+            self.p.salvar()
+            d.destroy()
+            self.construir()
+            self.status(f"{n} conta{'s' if n != 1 else ''} apagada{'s' if n != 1 else ''} da lista.", "ok")
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        btn_excluir = p.botao(linha, "Excluir", excluir, "primario", fonte=p.fonte(0, "bold"), pady=8)
+        btn_excluir.pack(side="left", fill="x", expand=True)
+        atualizar()
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        lb.focus_set()
+
+    def alternar_senha_visivel(self, i, lbl, senha):
+        if i in self.senhas_visiveis:
+            self.senhas_visiveis.discard(i)
+        else:
+            self.senhas_visiveis.add(i)
+        lbl.configure(text=senha if i in self.senhas_visiveis else "•" * len(senha))
+
+    def menu_login(self, e, i):
+        c = self.cfg["contas"][i]
+        m = self.p.novo_menu()
+        m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
+        m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
+        m.add_separator()
+        m.add_command(label="Copiar e-mail", command=lambda: self.copiar_senha(c["email"]))
+        m.add_command(label="Copiar senha", command=lambda: self.copiar_senha(c["senha"]))
+        m.add_separator()
+        m.add_command(label="Editar…", command=lambda: self.editar_conta(i))
+        m.add_command(label="Apagar", command=lambda: self.apagar_conta(i))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def cartao_login(self, pai, i, c):
+        p, t = self.p, self.p.t
+        borda = tk.Frame(pai, bg=t["border"])
+        borda.pack(fill="x", pady=(0, 8))
+        corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8)
+        corpo.pack(fill="both", padx=1, pady=1)
+        topo = tk.Frame(corpo, bg=t["surface"])
+        topo.pack(fill="x")
+        quando = tk.Label(topo, text=c.get("quando", "")[:10], font=p.fonte(-6), bg=t["surface"], fg=t["muted"])
+        quando.pack(side="right", anchor="n")
+        onde = tk.Label(topo, text=c.get("onde") or "Conta", font=p.fonte(-2, "bold"), bg=t["surface"],
+                        fg=t["text"], anchor="w")
+        onde.pack(fill="x")
+        email = tk.Label(corpo, text=c["email"], font=p.fonte(-3), bg=t["surface"], fg=t["text"], anchor="w",
+                         justify="left", wraplength=200)
+        email.pack(fill="x", pady=(2, 0))
+        self.descricoes.append(email)
+        if c.get("nascimento"):
+            tk.Label(corpo, text=f"nascimento {c['nascimento']}", font=p.fonte(-6), bg=t["surface"],
+                     fg=t["muted"], anchor="w").pack(fill="x")
+        linha = tk.Frame(corpo, bg=t["surface"])
+        linha.pack(fill="x")
+        visivel = i in self.senhas_visiveis
+        senha = tk.Label(linha, text=c["senha"] if visivel else "•" * len(c["senha"]), font=p.fonte(-3),
+                         bg=t["surface"], fg=t["muted"], anchor="w")
+        senha.pack(side="left")
+        olho = tk.Label(linha, text="ver / esconder", font=p.fonte(-6), bg=t["surface"], fg=t["accent"],
+                        cursor="hand2")
+        olho.pack(side="right")
+        olho.bind("<Button-1>", lambda e: self.alternar_senha_visivel(i, senha, c["senha"]))
+        botoes = tk.Frame(corpo, bg=t["surface"])
+        botoes.pack(fill="x", pady=(6, 0))
+        botoes.columnconfigure((0, 1), weight=1, uniform="b")
+        p.botao(botoes, "Colar e-mail", lambda: self.colar(c["email"], c["email"]), "primario",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        p.botao(botoes, "Colar senha", lambda: self.colar(c["senha"], "senha"), "primario",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
+        for wdg in (corpo, topo, onde, quando, email, linha, senha):
+            wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
+
+    def menu_contas(self, widget):
+        m = self.p.novo_menu()
+        if self.assist:
+            m.add_command(label="Fechar o assistente", command=self.assistente_concluir)
+        else:
+            m.add_command(label="Criar conta passo a passo", command=self.assistente_iniciar)
+        m.add_command(label="Guardar conta pronta…", command=self.editar_conta)
+        m.add_command(label="Excluir contas…", command=self.excluir_contas)
+        m.add_separator()
+        self.var_achar = tk.BooleanVar(value=self.cfg.get("achar_campos", True))
+        self.var_avancar = tk.BooleanVar(value=self.cfg.get("avancar_sozinho", True))
+        m.add_checkbutton(label="Achar o campo sozinho antes de colar", variable=self.var_achar,
+                          command=lambda: self.alternar_config("achar_campos"))
+        m.add_checkbutton(label="Tocar em Continue/Next depois de colar", variable=self.var_avancar,
+                          command=lambda: self.alternar_config("avancar_sozinho"))
+        self.var_perfil = tk.BooleanVar(value=self.cfg.get("perfil_automatico", True))
+        m.add_checkbutton(label="Pôr bio e foto sozinho em Editar perfil", variable=self.var_perfil,
+                          command=lambda: self.alternar_config("perfil_automatico"))
+        self.menu_teclas(m)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        self.popup(m, widget)
+
+    def construir_contas(self):
+        if self.assist:
+            return self.construir_assistente()
+        p, t, w = self.p, self.p.t, self.win
+        contas = self.cfg["contas"]
+        n = len(contas)
+        sub = self.subtitulo(f"E-mail e senha de cada conta · {n} guardada{'s' if n != 1 else ''}")
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        tecla = self.nome_tecla_acao("assistente")
+        p.botao(acoes, "Criar conta nova" + (f"  ({tecla})" if tecla else ""), self.assistente_iniciar,
+                "primario", fonte=p.fonte(-1, "bold"), pady=8).pack(fill="x")
+        linha2 = tk.Frame(acoes, bg=t["bg"])
+        linha2.pack(fill="x", pady=(6, 0))
+        linha2.columnconfigure((0, 1), weight=1, uniform="c")
+        p.botao(linha2, "+ Guardar conta pronta", self.editar_conta, fonte=p.fonte(-3), pady=4).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(linha2, "🗑 Excluir contas…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
+            row=0, column=1, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
+        if not contas:
+            tk.Label(lista, text="Nenhuma conta ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
+                pady=(40, 4))
+            tk.Label(lista, text="Depois de criar uma conta, clique em\n+ Guardar conta.", font=p.fonte(-3),
+                     bg=t["bg"], fg=t["muted"]).pack()
+        for i, c in enumerate(contas):
+            self.cartao_login(lista, i, c)
+        teclas = self.resumo_teclas()
+        self.nota_rodape(lista, (f"Teclas: {teclas}. " if teclas else "") +
+                         "Ficam guardadas só neste PC, no textos.json, sem proteção: não mande esse arquivo "
+                         "para ninguém. Botão direito numa conta: copiar, editar ou apagar.")
+        self.status(self.status_txt, self.status_tipo)
+
+    # --- teclas das ações
+
+    def nome_tecla_acao(self, acao):
+        a = (self.cfg.get("atalhos_acoes") or {}).get(acao)
+        return a["nome"] if a else ""
+
+    def resumo_teclas(self):
+        curtos = {"assistente": "próximo passo", "codigo": "código", "senha": "senha", "email": "e-mail", "bio": "bio",
+                  "curtir": "curtir auto"}
+        return " · ".join(f"{self.nome_tecla_acao(k)} {curtos[k]}" for k, _ in ACOES if self.nome_tecla_acao(k))
+
+    def menu_teclas(self, m):
+        """Acrescenta ao menu ⋯ o submenu das teclas das ações."""
+        sub = self.p.novo_menu()
+        for k, nome in ACOES:
+            tecla = self.nome_tecla_acao(k) or "sem tecla"
+            sub.add_command(label=f"{nome}: {tecla}", command=lambda k=k: self.editar_tecla_acao(k))
+        m.add_cascade(label="Teclas de atalho", menu=sub)
+
+    def editar_tecla_acao(self, acao):
+        p, t = self.p, self.p.t
+        chave = ("acao", acao)
+        atalho, capturando = [(self.cfg.get("atalhos_acoes") or {}).get(acao)], [False]
+        d = self.dialogo("Tecla de atalho")
+        tk.Label(d, text=NOMES_ACOES[acao], font=p.fonte(-3), bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=300).pack(fill="x", pady=(2, 10))
+        linha_tecla = tk.Frame(d, bg=t["bg"])
+        linha_tecla.pack(fill="x")
+        btn = p.botao(linha_tecla, "", lambda: iniciar(), "neutro", fonte=p.fonte(-2, "bold"), padx=12, pady=4)
+        btn.pack(side="left")
+        p.botao(linha_tecla, "Nenhuma", lambda: limpar(), "icone", fonte=p.fonte(-4), padx=6, pady=4).pack(
+            side="left", padx=(4, 0))
+        aviso = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left",
+                         wraplength=300)
+        aviso.pack(fill="x", pady=(4, 10))
+
+        def mostrar():
+            btn.label.configure(text=atalho[0]["nome"] if atalho[0] else "Clique para escolher")
+
+        def iniciar():
+            capturando[0] = True
+            p.parar_atalhos()  # senão a própria tecla dispararia o que ela faz hoje
+            btn.label.configure(text="Aperte a tecla…")
+            aviso.configure(text="Aperte a tecla ou combinação (ex.: F9, Num 1, Ctrl+1). Esc cancela.", fg=t["muted"])
+            d.focus_force()
+
+        def terminar():
+            capturando[0] = False
+            p.registrar_atalhos()
+            mostrar()
+
+        def limpar():
+            atalho[0] = None
+            aviso.configure(text="Vai ficar sem tecla.", fg=t["muted"])
+            if capturando[0]:
+                terminar()
+            mostrar()
+
+        def tecla(e):
+            if not capturando[0]:
+                return None
+            if e.keysym == "Escape":
+                aviso.configure(text="")
+                terminar()
+                return "break"
+            novo, erro = atalho_do_evento(e)
+            if erro:
+                aviso.configure(text=erro, fg=t["erro"])
+            elif novo:
+                atalho[0] = novo
+                dono = p.dono_atalho(novo["nome"], exceto=chave)
+                aviso.configure(fg=t["muted"], text=(
+                    f"{novo['nome']} estava {p.descrever_dono(dono)}. Ao salvar, ela fica sem tecla."
+                    if dono else f"Tecla escolhida: {novo['nome']}."))
+                terminar()
+            return "break"
+
+        def ao_fechar(e):
+            if e.widget is d and capturando[0]:
+                capturando[0] = False
+                p.registrar_atalhos()
+
+        def salvar(e=None):
+            if capturando[0] and e is not None:
+                return tecla(e)
+            if atalho[0]:
+                dono = p.dono_atalho(atalho[0]["nome"], exceto=chave)
+                if dono:
+                    p.tirar_atalho(dono)
+                self.cfg["atalhos_acoes"][acao] = atalho[0]
+            else:
+                self.cfg["atalhos_acoes"].pop(acao, None)
+            d.destroy()
+            p.aplicar()
+            self.construir()
+            self.status(f"{atalho[0]['nome']}: {NOMES_ACOES[acao].lower()}." if atalho[0]
+                        else "Ficou sem tecla.", "ok")
+            return "break"
+
+        def esc(e):
+            if capturando[0]:
+                return tecla(e)
+            d.destroy()
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x", pady=(4, 0))
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        p.botao(linha, "Salvar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        mostrar()
+        d.bind("<KeyPress>", tecla)
+        d.bind("<Destroy>", ao_fechar)
+        d.bind("<Return>", salvar)
+        d.bind("<Escape>", esc)
+        d.grab_set()
+        d.after(150, iniciar if not atalho[0] else (lambda: None))
+        return d
+
+    # --- assistente de criar conta (passo a passo, uma tecla por passo)
+
+    PASSOS_CONTA = (("data", "Data de nascimento"), ("email", "E-mail"), ("codigo", "Código do e-mail"),
+                    ("senha", "Senha"), ("bio", "Bio"), ("foto", "Foto de perfil"))
+
+    @staticmethod
+    def data_nova():
+        """Data de nascimento sorteada: maior de idade (19 a 32 anos), dia até 28 para valer em todo mês."""
+        r = secrets.SystemRandom()
+        return r.randint(1, 28), r.randint(1, 12), int(time.strftime("%Y")) - r.randint(19, 32)
+
+    def foto_livre(self, depois=None):
+        """Próxima foto do banco que ainda não foi usada. Se todas já foram, desenha uma nova
+        (com o Pillow), para nenhuma conta repetir a foto de outra."""
+        fotos = listar_fotos()
+        livres = [f for f in fotos if f not in self.cfg["fotos_usadas"]]
+        if (not livres or (depois in livres and len(livres) == 1)) and Image is not None:
+            try:
+                return gerar_fotos(1)[0]
+            except Exception:
+                registrar("ERRO ao gerar foto", sys.exc_info())
+        if not fotos:
+            return None
+        livres = livres or fotos
+        if depois in livres and len(livres) > 1:
+            return livres[(livres.index(depois) + 1) % len(livres)]
+        return livres[0]
+
+    def bio_nova(self, evitar=None):
+        bios = bios_de(self.cfg)
+        return secrets.choice([b for b in bios if b not in (evitar, self.p.ultima_bio)] or bios) if bios else ""
+
+    def assistente_iniciar(self):
+        d = self.p.email_dados
+        ja_estavam = {(m.get("data"), m.get("assunto")) for c in (d["contas"] if d else [])
+                      for m in (c.get("mensagens") or [])}
+        com_conta = {c["email"] for c in self.cfg["contas"]}
+        livres = [c["email"] for c in self.emails_visiveis() if c.get("email") and c["email"] not in com_conta]
+        self.assist = {"passo": self.PASSOS_CONTA[0][0], "feitos": [], "pulados": [],
+                       "email": livres[0] if livres else "",
+                       "senha": self.nova_senha(), "onde": "TikTok", "conta": None,
+                       "ignorar": ja_estavam if d else None, "codigo": "", "bio": self.bio_nova(),
+                       "foto": self.foto_livre(), "data": self.data_nova()}
+        self.cfg["aba_direita"] = "contas"
+        tecla = self.nome_tecla_acao("assistente")
+        onde = "Abra a tela de data de nascimento do cadastro"
+        self.status_txt, self.status_tipo = (
+            f"{onde} e aperte {tecla} (ou o botão azul)." if tecla else f"{onde} e clique no botão azul."), "info"
+        self.construir()
+
+    def assistente_tecla(self):
+        """A tecla do assistente: começa, ou faz o passo destacado."""
+        if self.cfg.get("aba_direita") != "contas":
+            self.cfg["aba_direita"] = "contas"
+            self.construir()
+        if not self.assist:
+            self.assistente_iniciar()
+        elif self.assist["passo"] == "fim":
+            self.assistente_concluir()
+        else:
+            self.assistente_fazer(self.assist["passo"])
+
+    def assistente_guardar(self):
+        """Guarda (ou atualiza) a conta assim que tiver e-mail e senha."""
+        a = self.assist
+        if not (a["email"] and a["senha"]):
+            return
+        contas = self.cfg["contas"]
+        conta = a["conta"]
+        if conta is None or not any(c is conta for c in contas):
+            conta = a["conta"] = {"email": "", "senha": "", "onde": "", "quando": time.strftime("%d/%m/%Y %H:%M")}
+            contas.insert(0, conta)
+            self.senhas_visiveis.clear()
+        conta.update(email=a["email"], senha=a["senha"], onde=a["onde"])
+        if "data" in a["feitos"]:
+            conta["nascimento"] = "{:02d}/{:02d}/{}".format(*a["data"])
+        self.p.salvar()
+
+    def assistente_fazer(self, passo):
+        a = self.assist
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        if passo == "data":
+            dia, mes, ano = a["data"]
+            self.p.adb.agendar(self.p.adb.por_data, dia, mes, ano, self.cfg.get("avancar_sozinho", True))
+            self.status(f"Pondo a data {dia:02d}/{mes:02d}/{ano}… não mexa no emulador.")
+        elif passo == "email":
+            if not a["email"].strip():
+                self.status("Escolha ou escreva o e-mail primeiro.", "erro")
+                return
+            a["email"] = a["email"].strip()
+            self.colar_campo(a["email"], a["email"], "email")
+            self.assistente_guardar()
+        elif passo == "senha":
+            self.colar_campo(a["senha"], "senha", "senha")
+            self.assistente_guardar()
+        elif passo == "codigo":
+            achado = self.p.ultimo_codigo(a["email"] or None, a["ignorar"])
+            if not achado:
+                self.atualizar_emails()
+                self.status(f"O código ainda não chegou em {a['email'] or 'nenhum e-mail'}. "
+                            "Espere o e-mail e tente de novo.", "erro")
+                return
+            a["codigo"] = achado[0]
+            self.colar_campo(achado[0], f"código {achado[0]}", "codigo")
+        elif passo == "bio":
+            if not a["bio"]:
+                self.status("Não há frases de bio (aba Bio).", "erro")
+                return
+            if self.cfg.get("perfil_automatico", True):
+                self.p.ultima_bio = a["bio"]
+                self.p.copiar(a["bio"])
+                atraso = max(0, int(self.cfg.get("atraso_colar_ms", 400))) / 1000
+                self.p.adb.agendar(self.p.adb.perfil_bio, a["bio"], atraso)
+                self.status("Colocando a bio no perfil… não mexa no emulador.")
+            else:
+                self.p.colar_bio(a["bio"], campo="bio", avancar=self.cfg.get("avancar_sozinho", True))
+                self.status(f"Procurando o campo da bio e colando: {a['bio']}")
+        elif passo == "foto":
+            if not a["foto"]:
+                self.status("Não há fotos no banco. Adicione na aba Fotos ou pule este passo.", "erro")
+                return
+            if self.cfg.get("perfil_automatico", True):
+                caminho = os.path.join(DIR_FOTOS, a["foto"])
+                if not os.path.isfile(caminho):
+                    self.status("A foto escolhida não existe mais. Clique em Outra foto.", "erro")
+                    return
+                self.cfg["fotos_usadas"][a["foto"]] = time.strftime("%d/%m %H:%M")
+                self.p.salvar()
+                self.p.adb.agendar(self.p.adb.perfil_foto, caminho)
+                self.status("Trocando a foto do perfil… não mexa no emulador.")
+            else:
+                self.enviar_foto(a["foto"])
+        self.assistente_marcar(passo, "feitos")
+
+    def colar_campo(self, texto, resumo, campo):
+        """Assistente: acha o campo na tela, cola e (se ligado) toca em Continue/Next."""
+        self.p.enviar_texto(texto, resumo, gravacao=False, campo=campo,
+                            avancar=self.cfg.get("avancar_sozinho", True))
+        self.status(f"Procurando o campo e colando: {resumo}" if self.cfg.get("achar_campos", True)
+                    else f"Colando no campo em foco: {resumo}")
+
+    def alternar_config(self, chave):
+        self.cfg[chave] = not self.cfg.get(chave, True)
+        self.p.salvar()
+        self.construir()
+
+    def assistente_marcar(self, passo, lista):
+        a = self.assist
+        for l in ("feitos", "pulados"):
+            if passo in a[l]:
+                a[l].remove(passo)
+        a[lista].append(passo)
+        ordem = [k for k, _ in self.PASSOS_CONTA]
+        resto = [k for k in ordem[ordem.index(passo) + 1:] + ordem[:ordem.index(passo)]
+                 if k not in a["feitos"] and k not in a["pulados"]]
+        a["passo"] = resto[0] if resto else "fim"
+        if lista == "pulados" or a["passo"] == "fim":
+            self.status_txt, self.status_tipo = ("Tudo feito. Clique em Concluir.", "ok") if a["passo"] == "fim" \
+                else ("Passo pulado.", "info")
+        self.construir()
+
+    def assistente_falhou(self, passo):
+        """O passo não colou (campo não achado): volta para ele."""
+        a = self.assist
+        if a and passo in a["feitos"]:
+            a["feitos"].remove(passo)
+            a["passo"] = passo
+            if self.cfg.get("aba_direita") == "contas":
+                self.construir()
+
+    def assistente_ir(self, passo):
+        self.assist["passo"] = passo
+        self.construir()
+
+    def assistente_concluir(self):
+        a = self.assist
+        self.assistente_guardar()
+        self.assist = None
+        self.construir()
+        if a["conta"] is not None:
+            self.status(f"Conta guardada: {a['email']}.", "ok")
+        else:
+            self.status("Assistente fechado.")
+
+    def construir_assistente(self):
+        p, t, w = self.p, self.p.t, self.win
+        a = self.assist
+        tecla = self.nome_tecla_acao("assistente")
+        achar, avancar = self.cfg.get("achar_campos", True), self.cfg.get("avancar_sozinho", True)
+        sub = self.subtitulo("Criar conta passo a passo · " + (
+            f"{tecla} faz o passo destacado" if tecla else "o botão azul faz o passo destacado") + ". " + (
+            ("Acha o campo sozinho" + (" e toca em Continue." if avancar else ".")) if achar
+            else "Toque antes no campo certo do app."))
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1), weight=1, uniform="a")
+        fim = a["passo"] == "fim"
+        p.botao(acoes, "Fechar", self.assistente_concluir, fonte=p.fonte(-2), pady=8).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(acoes, "Concluir", self.assistente_concluir, "primario" if fim else "neutro",
+                fonte=p.fonte(-1, "bold"), pady=8).grid(row=0, column=1, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
+        for n, (chave, nome) in enumerate(self.PASSOS_CONTA, 1):
+            self.passo_assistente(lista, n, chave, nome)
+        if fim:
+            tk.Label(lista, text="Tudo feito! Clique em Concluir." if a["conta"] is not None else
+                     "Passos terminados. Clique em Concluir.", font=p.fonte(-1, "bold"), bg=t["bg"], fg=t["ok"],
+                     anchor="w").pack(fill="x", pady=(4, 0))
+        self.nota_rodape(lista, "A conta é guardada sozinha na aba Contas assim que tiver e-mail e senha. "
+                         "Clique no nome de um passo para voltar nele. O assistente não roda a gravação em uso. "
+                         "⋯ liga e desliga achar o campo e tocar em Continue.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def passo_assistente(self, pai, n, chave, nome):
+        p, t = self.p, self.p.t
+        a = self.assist
+        atual = a["passo"] == chave
+        feito, pulado = chave in a["feitos"], chave in a["pulados"]
+        borda = tk.Frame(pai, bg=t["accent"] if atual else t["border"])
+        borda.pack(fill="x", pady=(0, 6))
+        corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8 if atual else 5)
+        corpo.pack(fill="both", padx=2 if atual else 1, pady=2 if atual else 1)
+        topo = tk.Frame(corpo, bg=t["surface"], cursor="hand2")
+        topo.pack(fill="x")
+        titulo = tk.Label(topo, text=f"✓ {nome}" if feito else f"{n}. {nome}", font=p.fonte(-2 if atual else -3, "bold"), bg=t["surface"],
+                          fg=t["ok"] if feito and not atual else t["text"], anchor="w", cursor="hand2")
+        titulo.pack(side="left")
+        if pulado:
+            tk.Label(topo, text="pulado", font=p.fonte(-6), bg=t["surface"], fg=t["muted"]).pack(side="right")
+        if not atual:
+            resumo = {"email": a["email"], "senha": a["senha"] if feito else "", "codigo": a["codigo"],
+                      "bio": a["bio"] if feito else "", "foto": a["foto"] if feito else "",
+                      "data": "{:02d}/{:02d}/{}".format(*a["data"])}[chave]
+            if resumo:
+                r = tk.Label(corpo, text=resumo, font=p.fonte(-5), bg=t["surface"], fg=t["muted"], anchor="w",
+                             justify="left", wraplength=200)
+                r.pack(fill="x")
+                self.descricoes.append(r)
+            for wdg in (topo, titulo):
+                wdg.bind("<Button-1>", lambda e: self.assistente_ir(chave))
+            return
+        principal, secundario = None, None
+        if chave == "data":
+            tk.Label(corpo, text="{:02d}/{:02d}/{}".format(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
+                     fg=t["text"], anchor="w").pack(fill="x", pady=(2, 2))
+            dica = tk.Label(corpo, text="O painel gira a roleta de dia, mês e ano da tela de aniversário. "
+                            "Se não der, ponha esta data à mão.", font=p.fonte(-6), bg=t["surface"],
+                            fg=t["muted"], anchor="w", justify="left", wraplength=200)
+            dica.pack(fill="x", pady=(0, 6))
+            self.descricoes.append(dica)
+
+            def outra_data():
+                a["data"] = self.data_nova()
+                self.construir()
+            principal = ("Pôr data", lambda: self.assistente_fazer("data"))
+            secundario = ("Outra data", outra_data)
+        elif chave == "email":
+            self.campo_email_assistente(corpo)
+            principal = ("Colar e-mail", lambda: self.assistente_fazer("email"))
+        elif chave == "senha":
+            tk.Label(corpo, text=a["senha"], font=p.fonte(3, "bold"), bg=t["surface"], fg=t["text"],
+                     anchor="w").pack(fill="x", pady=(2, 6))
+
+            def outra_senha():
+                a["senha"] = self.nova_senha()
+                if a["conta"] is not None:
+                    self.assistente_guardar()
+                self.construir()
+            principal = ("Colar senha", lambda: self.assistente_fazer("senha"))
+            secundario = ("Gerar outra", outra_senha)
+        elif chave == "codigo":
+            achado = self.p.ultimo_codigo(a["email"] or None, a["ignorar"])
+            if achado:
+                tk.Label(corpo, text=achado[0], font=p.fonte(4, "bold"), bg=t["surface"], fg=t["text"],
+                         anchor="w").pack(fill="x", pady=(2, 6))
+                principal = (f"Colar {achado[0]}", lambda: self.assistente_fazer("codigo"))
+            else:
+                msg = (f"Esperando o e-mail com o código chegar em {a['email']}…" if self.p.email_dados else
+                       "A aba E-mails não está conectada: o código não vai aparecer aqui.")
+                lbl = tk.Label(corpo, text=msg, font=p.fonte(-4), bg=t["surface"], fg=t["muted"], anchor="w",
+                               justify="left", wraplength=200)
+                lbl.pack(fill="x", pady=(2, 6))
+                self.descricoes.append(lbl)
+                principal = ("Colar código", lambda: self.assistente_fazer("codigo"))
+                secundario = ("Ver e-mails agora", self.atualizar_emails)
+        elif chave == "bio":
+            lbl = tk.Label(corpo, text=a["bio"] or "(sem frases na aba Bio)", font=p.fonte(-1), bg=t["surface"],
+                           fg=t["text"], anchor="w", justify="left", wraplength=200)
+            lbl.pack(fill="x", pady=(2, 6))
+            self.descricoes.append(lbl)
+
+            def outra_bio():
+                a["bio"] = self.bio_nova(a["bio"])
+                self.construir()
+            auto = self.cfg.get("perfil_automatico", True)
+            if auto:
+                dica = tk.Label(corpo, text="O painel abre Editar perfil, escreve a bio e salva. Faça depois que "
+                                "a conta estiver criada.", font=p.fonte(-6), bg=t["surface"], fg=t["muted"],
+                                anchor="w", justify="left", wraplength=200)
+                dica.pack(fill="x", pady=(0, 6))
+                self.descricoes.append(dica)
+            principal = ("Pôr bio no perfil" if auto else "Colar bio", lambda: self.assistente_fazer("bio"))
+            secundario = ("Outra frase", outra_bio)
+        elif chave == "foto":
+            if a["foto"]:
+                img = self.miniatura_de(os.path.join(DIR_FOTOS, a["foto"]))
+                if img:
+                    tk.Label(corpo, image=img, bg=t["border"], bd=0, padx=1, pady=1).pack(anchor="w", pady=(2, 2))
+                tk.Label(corpo, text=a["foto"], font=p.fonte(-6), bg=t["surface"], fg=t["muted"], anchor="w").pack(
+                    fill="x", pady=(0, 6))
+            else:
+                tk.Label(corpo, text="Nenhuma foto no banco (aba Fotos).", font=p.fonte(-4), bg=t["surface"],
+                         fg=t["muted"], anchor="w").pack(fill="x", pady=(2, 6))
+
+            def outra_foto():
+                a["foto"] = self.foto_livre(a["foto"])
+                self.construir()
+            auto = self.cfg.get("perfil_automatico", True)
+            principal = ("Pôr foto no perfil" if auto else "Mandar foto", lambda: self.assistente_fazer("foto"))
+            secundario = ("Outra foto", outra_foto) if a["foto"] else None
+        botoes = tk.Frame(corpo, bg=t["surface"])
+        botoes.pack(fill="x")
+        botoes.columnconfigure((0, 1), weight=1, uniform="b")
+        tecla = self.nome_tecla_acao("assistente")
+        p.botao(botoes, principal[0] + (f"  ({tecla})" if tecla else ""), principal[1], "primario",
+                fonte=p.fonte(-3, "bold"), pady=6, padx=4).grid(row=0, column=0, columnspan=2, sticky="ew")
+        if secundario:
+            p.botao(botoes, secundario[0], secundario[1], fonte=p.fonte(-4), pady=4, padx=4).grid(
+                row=1, column=0, sticky="ew", padx=(0, 4), pady=(4, 0))
+        p.botao(botoes, "Pular", lambda: self.assistente_marcar(chave, "pulados"), "icone", fonte=p.fonte(-4),
+                pady=4, padx=4).grid(row=1, column=0 if not secundario else 1, columnspan=1 if secundario else 2,
+                                     sticky="ew", pady=(4, 0))
+
+    def campo_email_assistente(self, pai):
+        p, t = self.p, self.p.t
+        a = self.assist
+        com_conta = {c["email"] for c in self.cfg["contas"] if c is not a["conta"]}
+        emails = [c["email"] for c in self.emails_visiveis() if c.get("email")]
+        for e in emails[:8]:
+            sel = e == a["email"]
+            texto = ("● " if sel else "○ ") + e + ("  · já tem conta" if e in com_conta else "")
+            lbl = tk.Label(pai, text=texto, font=p.fonte(-4, "bold" if sel else "normal"), bg=t["surface"],
+                           fg=t["accent"] if sel else (t["muted"] if e in com_conta else t["text"]), anchor="w",
+                           cursor="hand2")
+            lbl.pack(fill="x")
+
+            def escolher(ev, e=e):
+                a["email"] = e
+                self.construir()
+            lbl.bind("<Button-1>", escolher)
+        if len(emails) > 8:
+            tk.Label(pai, text=f"… e mais {len(emails) - 8} (escreva abaixo)", font=p.fonte(-6), bg=t["surface"],
+                     fg=t["muted"], anchor="w").pack(fill="x")
+        tk.Label(pai, text="Ou escreva:" if emails else "E-mail:", font=p.fonte(-5), bg=t["surface"], fg=t["muted"],
+                 anchor="w").pack(fill="x", pady=(4, 1))
+        moldura = tk.Frame(pai, bg=t["border"])
+        moldura.pack(fill="x", pady=(0, 6))
+        var = tk.StringVar(value=a["email"])
+        ent = tk.Entry(moldura, textvariable=var, font=p.fonte(-3), bg=t["input"], fg=t["text"],
+                       insertbackground=t["text"], relief="flat", bd=0, highlightthickness=0)
+        ent.pack(fill="x", padx=1, pady=1, ipady=4, ipadx=4)
+        var.trace_add("write", lambda *_: a.__setitem__("email", var.get()))
+        ent.bind("<Return>", lambda e: self.assistente_fazer("email"))
+
+    # --- aba de bio (frases de efeito)
+
+    def guardar_bios(self, bios):
+        self.cfg["bios"] = bios
+        self.p.salvar()
+        self.construir()
+
+    def editar_bio(self, i=None):
+        bios = bios_de(self.cfg)
+
+        def aceitar(texto, _pasta):
+            texto = " ".join(texto.split())
+            if not texto:
+                return "Escreva a frase."
+            if len(texto) > BIO_MAX:
+                return f"Tem {len(texto)} letras. O TikTok aceita até {BIO_MAX}."
+            if i is None:
+                bios.insert(0, texto)
+            else:
+                bios[i] = texto
+            self.guardar_bios(bios)
+            self.status("Frase salva.", "ok")
+            return None
+        self.pedir_nome("Nova frase" if i is None else "Editar frase", f"Frase para a bio (até {BIO_MAX} letras)",
+                        "" if i is None else bios[i], aceitar)
+
+    def apagar_bio(self, i):
+        bios = bios_de(self.cfg)
+        del bios[i]
+        self.guardar_bios(bios)
+        self.status("Frase apagada.")
+
+    def colar_bio(self, frase):
+        self.p.colar_bio(frase)
+        self.status(f"Colando no emulador: {frase}")
+
+    def sortear_bio(self):
+        frase = self.p.sortear_bio()
+        if frase:
+            self.status(f"Colando no emulador: {frase}")
+
+    def padrao_bios(self):
+        if messagebox.askyesno("Frases padrão", "Trocar a lista pelas frases que vieram com o painel?\n\n"
+                               "As frases que você escreveu somem.", parent=self.win):
+            self.guardar_bios(None)
+            self.status("Frases padrão de volta.", "ok")
+
+    def menu_frase(self, e, i, frase):
+        m = self.p.novo_menu()
+        m.add_command(label="Colar no emulador", command=lambda: self.colar_bio(frase))
+        m.add_command(label="Copiar", command=lambda: self.copiar_senha(frase))
+        m.add_separator()
+        m.add_command(label="Editar…", command=lambda: self.editar_bio(i))
+        m.add_command(label="Apagar", command=lambda: self.apagar_bio(i))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def menu_bio(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="Nova frase…", command=self.editar_bio)
+        m.add_command(label="Voltar às frases padrão", command=self.padrao_bios)
+        self.menu_teclas(m)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        self.popup(m, widget)
+
+    def construir_bio(self):
+        p, t, w = self.p, self.p.t, self.win
+        bios = bios_de(self.cfg)
+        sub = self.subtitulo(f"Frases para a bio · {len(bios)} frases · o TikTok aceita até {BIO_MAX} letras")
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure(0, weight=2, uniform="a")
+        acoes.columnconfigure(1, weight=1, uniform="a")
+        p.botao(acoes, "Sortear e colar", self.sortear_bio, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(acoes, "+ Nova", self.editar_bio, fonte=p.fonte(-1), pady=8).grid(row=0, column=1, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub))
+        if not bios:
+            tk.Label(lista, text="Nenhuma frase", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(pady=(40, 4))
+        for i, frase in enumerate(bios):
+            linha = tk.Frame(lista, bg=t["bg"], cursor="hand2")
+            linha.pack(fill="x", pady=(0, 6))
+            a = tk.Label(linha, text=frase, font=p.fonte(-2), bg=t["bg"], fg=t["text"], anchor="w", justify="left",
+                         wraplength=230, cursor="hand2")
+            a.pack(fill="x")
+            self.descricoes.append(a)
+            wdgs = [linha, a]
+            if len(frase) > BIO_MAX:
+                b = tk.Label(linha, text=f"longa demais: {len(frase)} letras", font=p.fonte(-6), bg=t["bg"],
+                             fg=t["erro"], anchor="w")
+                b.pack(fill="x")
+                wdgs.append(b)
+            for wdg in wdgs:
+                wdg.bind("<Button-1>", lambda e, f=frase: self.colar_bio(f))
+                wdg.bind("<Button-3>", lambda e, i=i, f=frase: self.menu_frase(e, i, f))
+                wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
+                wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
+        self.nota_rodape(lista, "Clique na caixa da bio no app antes de colar. "
+                         "Botão direito numa frase: copiar, editar ou apagar.")
+        self.status(self.status_txt, self.status_tipo)
+
+    # --- aba de fotos (banco de fotos de perfil)
+
+    def miniatura_de(self, caminho):
+        try:
+            mtime = os.path.getmtime(caminho)
+        except OSError:
+            return None
+        guardada = self.miniaturas.get(caminho)
+        if guardada and guardada[0] == mtime:
+            return guardada[1]
+        img = miniatura(caminho)
+        self.miniaturas[caminho] = (mtime, img)
+        return img
+
+    def enviar_foto(self, nome, lbl_usada=None):
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        caminho = os.path.join(DIR_FOTOS, nome)
+        if not os.path.isfile(caminho):
+            self.construir()
+            return
+        quando = time.strftime("%d/%m %H:%M")
+        self.cfg["fotos_usadas"][nome] = quando
+        self.p.salvar()
+        if lbl_usada is not None and lbl_usada.winfo_exists():
+            lbl_usada.configure(text=f"usada {quando[:5]}")
+        self.status(f"Mandando {nome} ao emulador…")
+        self.p.adb.agendar(self.p.adb.enviar_foto, caminho)
+
+    def gerar_fotos_banco(self, n=10):
+        if self.gerando_fotos:
+            return
+        self.gerando_fotos = True
+        self.construir()
+        self.status(f"Desenhando {n} fotos…")
+        ui = self.p.ui
+
+        def trabalho():
+            try:
+                ui.put(("fotos_geradas", len(gerar_fotos(n)), ""))
+            except Exception as e:
+                registrar("ERRO ao gerar fotos", sys.exc_info())
+                ui.put(("fotos_geradas", 0, str(e)))
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def fotos_geradas(self, n, erro):
+        self.gerando_fotos = False
+        self.construir()
+        if erro:
+            self.status(f"Não consegui gerar as fotos: {erro}", "erro")
+        else:
+            self.status(f"{n} fotos novas no banco. Clique numa para mandar ao emulador.", "ok")
+
+    def adicionar_fotos(self):
+        arquivos = filedialog.askopenfilenames(
+            parent=self.win, title="Escolha as fotos de perfil",
+            filetypes=[("Imagens", " ".join("*" + e for e in EXT_FOTOS)), ("Todos os arquivos", "*.*")])
+        if not arquivos:
+            return
+        os.makedirs(DIR_FOTOS, exist_ok=True)
+        copiadas = 0
+        for origem in arquivos:
+            if not origem.lower().endswith(EXT_FOTOS):
+                continue
+            base, ext = os.path.splitext(os.path.basename(origem))
+            destino, n = os.path.join(DIR_FOTOS, base + ext), 2
+            if os.path.abspath(origem) == os.path.abspath(destino):
+                continue
+            while os.path.exists(destino):
+                destino, n = os.path.join(DIR_FOTOS, f"{base} ({n}){ext}"), n + 1
+            try:
+                shutil.copyfile(origem, destino)
+                copiadas += 1
+            except OSError as e:
+                self.status(f"Não consegui copiar {os.path.basename(origem)}: {e}", "erro")
+        self.construir()
+        if copiadas:
+            self.status(f"{copiadas} foto{'s' if copiadas != 1 else ''} no banco.", "ok")
+
+    def abrir_pasta_fotos(self, arquivo=None):
+        os.makedirs(DIR_FOTOS, exist_ok=True)
+        alvo = os.path.join(DIR_FOTOS, arquivo) if arquivo else DIR_FOTOS
+        try:
+            if WINDOWS:
+                os.startfile(alvo)
+            else:
+                subprocess.Popen(["xdg-open", alvo])
+        except OSError as e:
+            self.status(f"Não consegui abrir: {e}", "erro")
+
+    def apagar_foto(self, nome):
+        if not messagebox.askyesno("Tirar foto", f"Apagar {nome} do banco de fotos?", parent=self.win):
+            return
+        try:
+            os.remove(os.path.join(DIR_FOTOS, nome))
+        except OSError as e:
+            self.status(f"Não consegui apagar: {e}", "erro")
+            return
+        self.cfg["fotos_usadas"].pop(nome, None)
+        self.miniaturas.pop(os.path.join(DIR_FOTOS, nome), None)
+        self.p.salvar()
+        self.construir()
+        self.status("Foto apagada do banco.")
+
+    def esquecer_usadas(self):
+        self.cfg["fotos_usadas"] = {}
+        self.p.salvar()
+        self.construir()
+
+    def menu_foto(self, e, nome, lbl_usada):
+        m = self.p.novo_menu()
+        m.add_command(label="Mandar ao emulador", command=lambda: self.enviar_foto(nome, lbl_usada))
+        m.add_command(label="Abrir no PC", command=lambda: self.abrir_pasta_fotos(nome))
+        m.add_separator()
+        m.add_command(label="Apagar do banco", command=lambda: self.apagar_foto(nome))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def menu_fotos(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="Adicionar fotos…", command=self.adicionar_fotos)
+        m.add_command(label="Abrir a pasta das fotos", command=self.abrir_pasta_fotos)
+        if self.cfg["fotos_usadas"]:
+            m.add_command(label="Esquecer quais já foram usadas", command=self.esquecer_usadas)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        self.popup(m, widget)
+
+    def construir_fotos(self):
+        p, t, w = self.p, self.p.t, self.win
+        fotos = listar_fotos()
+        texto = f"Fotos de perfil · {len(fotos)} foto{'s' if len(fotos) != 1 else ''}"
+        if Image is None:
+            texto += " · sem o Pillow só PNG e GIF aparecem em miniatura"
+        sub = self.subtitulo(texto)
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure(0, weight=2, uniform="a")
+        acoes.columnconfigure(1, weight=1, uniform="a")
+        linha = 0
+        if Image is not None:
+            p.botao(acoes, "Gerando…" if self.gerando_fotos else "Gerar 10 fotos novas", self.gerar_fotos_banco,
+                    "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(row=0, column=0, columnspan=2, sticky="ew",
+                                                                      pady=(0, 6))
+            linha = 1
+        p.botao(acoes, "+ Do PC", self.adicionar_fotos, "neutro" if Image is not None else "primario",
+                fonte=p.fonte(-2), pady=6).grid(row=linha, column=0, sticky="ew", padx=(0, 6))
+        p.botao(acoes, "Pasta", self.abrir_pasta_fotos, fonte=p.fonte(-2), pady=6).grid(
+            row=linha, column=1, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub))
+        if not fotos:
+            tk.Label(lista, text="Nenhuma foto ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
+                pady=(40, 4))
+            tk.Label(lista, text="Clique em Gerar 10 fotos novas\nou em + Do PC." if Image is not None else
+                     "Clique em + Do PC e escolha\nimagens do computador.", font=p.fonte(-3),
+                     bg=t["bg"], fg=t["muted"]).pack()
+        grade = tk.Frame(lista, bg=t["bg"])
+        grade.pack(fill="x")
+        grade.columnconfigure((0, 1, 2), weight=1, uniform="f")
+        for n, nome in enumerate(fotos):
+            img = self.miniatura_de(os.path.join(DIR_FOTOS, nome))
+            cel = tk.Frame(grade, bg=t["bg"], cursor="hand2")
+            cel.grid(row=n // 3, column=n % 3, pady=(0, 6))
+            if img:
+                foto = tk.Label(cel, image=img, bg=t["border"], bd=0, padx=1, pady=1, cursor="hand2")
+            else:
+                foto = tk.Label(cel, text=os.path.splitext(nome)[0][:20], font=p.fonte(-6), bg=t["surface"],
+                                fg=t["muted"], width=10, height=5, wraplength=MINIATURA - 6, cursor="hand2")
+            foto.pack()
+            usada = self.cfg["fotos_usadas"].get(nome, "")
+            lbl = tk.Label(cel, text=f"usada {usada[:5]}" if usada else " ", font=p.fonte(-7), bg=t["bg"],
+                           fg=t["muted"], cursor="hand2")
+            lbl.pack()
+            for wdg in (cel, foto, lbl):
+                wdg.bind("<Button-1>", lambda e, nm=nome, l=lbl: self.enviar_foto(nm, l))
+                wdg.bind("<Button-3>", lambda e, nm=nome, l=lbl: self.menu_foto(e, nm, l))
+                wdg.bind("<Enter>", lambda e, f=foto, i=img: f.configure(bg=t["accent"]) if i else None)
+                wdg.bind("<Leave>", lambda e, f=foto, i=img: f.configure(bg=t["border"]) if i else None)
+        self.nota_rodape(lista, "Clique numa foto: ela vai para a galeria do emulador (pasta Perfil) como a mais "
+                         "nova. No app, troque a foto de perfil e escolha a primeira da galeria. "
+                         "Botão direito: abrir ou apagar do banco.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def menu_emails(self, widget):
+        m = self.p.novo_menu()
+        if self.cfg.get("email_token"):
+            m.add_command(label="Atualizar agora", command=self.atualizar_emails)
+            m.add_command(label="Trocar servidor ou token…", command=self.trocar_servidor)
+            m.add_command(label="Desconectar", command=self.desconectar)
+            m.add_separator()
+        if self.cfg["emails_ocultos"]:
+            m.add_command(label=f"Mostrar contas escondidas ({len(self.cfg['emails_ocultos'])})",
+                          command=self.mostrar_todos_emails)
+        self.menu_teclas(m)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def atualizar_emails(self):
+        if self.p.email:
+            self.p.email.atualizar()
+            self.status("Atualizando…")
+
+    def emails_com_conta(self):
+        """E-mails já usados numa conta guardada (menos o que o assistente está usando agora)."""
+        atual = self.assist["conta"] if self.assist else None
+        return {c["email"].strip().lower() for c in self.cfg["contas"] if c.get("email") and c is not atual}
+
+    def atualizar_livres(self):
+        """Botão ⟳: busca os e-mails de novo e mostra só os que ainda não viraram conta."""
+        if not self.cfg.get("emails_so_livres", True):
+            self.cfg["emails_so_livres"] = True
+            self.p.salvar()
+            self.construir()
+        if self.p.email:
+            self.atualizar_emails()
+        else:
+            self.status("A aba E-mails não está conectada.", "erro")
+
+    def alternar_so_livres(self):
+        self.cfg["emails_so_livres"] = not self.cfg.get("emails_so_livres", True)
+        self.p.salvar()
+        self.construir()
+
+    def trocar_servidor(self):
+        self.p.desconectar_email()
+        self.cfg["email_token"] = ""
+        self.p.salvar()
+        self.construir()
+
+    def desconectar(self):
+        if not messagebox.askyesno("Desconectar", "Desconectar do painel de e-mails e apagar o token deste PC?",
+                                   parent=self.win):
+            return
+        self.trocar_servidor()
+        self.status("Desconectado.")
+
+    def form_email(self):
+        p, t, w = self.p, self.p.t, self.win
+        caixa = tk.Frame(w, bg=t["bg"], padx=14)
+        caixa.pack(fill="both", expand=True)
+        tk.Label(caixa, text="Conectar ao painel de e-mails", font=p.fonte(1, "bold"), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x", pady=(14, 2))
+        tk.Label(caixa, text="Use o mesmo endereço e token do site Caixa de Recebimento.", font=p.fonte(-4),
+                 bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=250).pack(fill="x", pady=(0, 10))
+        campos = {}
+        for chave, rotulo, valor, oculto in (
+                ("api", "Endereço da API", self.cfg.get("email_api") or EMAIL_API_PADRAO, False),
+                ("tok", "Token de acesso", "", True)):
+            tk.Label(caixa, text=rotulo, font=p.fonte(-3, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(
+                fill="x", pady=(4, 2))
+            moldura = tk.Frame(caixa, bg=t["border"])
+            moldura.pack(fill="x")
+            ent = tk.Entry(moldura, font=p.fonte(-2), bg=t["input"], fg=t["text"], insertbackground=t["text"],
+                           relief="flat", bd=0, highlightthickness=0, show="•" if oculto else "")
+            ent.insert(0, valor)
+            ent.pack(fill="x", padx=1, pady=1, ipady=6, ipadx=6)
+            ent.bind("<FocusIn>", lambda e, m=moldura: m.configure(bg=t["accent"]))
+            ent.bind("<FocusOut>", lambda e, m=moldura: m.configure(bg=t["border"]))
+            campos[chave] = ent
+        self.lbl_conexao = tk.Label(caixa, text="", font=p.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w",
+                                    justify="left", wraplength=250)
+        self.btn_conectar = p.botao(caixa, "Conectar", lambda: self.conectar(campos), "primario",
+                                    fonte=p.fonte(-1, "bold"), pady=8)
+        self.btn_conectar.pack(fill="x", pady=(12, 0))
+        self.lbl_conexao.pack(fill="x", pady=(6, 0))
+        tk.Label(caixa, text="O token fica salvo só neste PC (no textos.json, ao lado do painel).", font=p.fonte(-5),
+                 bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=250).pack(fill="x", pady=(10, 0))
+        for ent in campos.values():
+            ent.bind("<Return>", lambda e: self.conectar(campos))
+        campos["tok"].focus_set()
+
+    def conectar(self, campos):
+        api = campos["api"].get().strip().rstrip("/")
+        tok = campos["tok"].get().strip()
+        if not api or not tok:
+            self.lbl_conexao.configure(text="Preencha o endereço e o token.")
+            return
+        self.btn_conectar.label.configure(text="Conectando…")
+        self.lbl_conexao.configure(text="")
+        ui = self.p.ui
+
+        def testar():
+            try:
+                pedir_api(api, tok, "/ping")
+                ui.put(("email_ping", True, api, tok, ""))
+            except ApiErro as e:
+                ui.put(("email_ping", False, api, tok, "Token inválido." if e.auth else f"Não foi possível: {e}."))
+        threading.Thread(target=testar, daemon=True).start()
+
+    def resposta_conexao(self, ok, api, tok, erro):
+        if not ok:
+            if getattr(self, "lbl_conexao", None) and self.lbl_conexao.winfo_exists():
+                self.lbl_conexao.configure(text=erro)
+                self.btn_conectar.label.configure(text="Conectar")
+            return
+        self.cfg["email_api"], self.cfg["email_token"] = api, tok
+        self.p.salvar()
+        self.p.conectar_email()
+        self.construir()
+        self.status("Conectado ao painel de e-mails.", "ok")
+
+    def mensagem_email(self, pai, m, conta, mostrar_conta):
+        """Uma linha de mensagem: clicar cola o código do assunto (ou o assunto, se não houver código)."""
+        p, t = self.p, self.p.t
+        linha = tk.Frame(pai, bg=pai["bg"], cursor="hand2")
+        linha.pack(fill="x", pady=(4, 0))
+        assunto = m.get("assunto") or "(sem assunto)"
+        codigo = achar_codigo(m.get("assunto"))
+        quando = tempo_relativo(m.get("data"))
+        a = tk.Label(linha, text=("● " if not m.get("lida") else "") + assunto, font=p.fonte(-3, "normal" if m.get("lida") else "bold"),
+                     bg=pai["bg"], fg=t["text"], anchor="w", justify="left", wraplength=200, cursor="hand2")
+        a.pack(fill="x")
+        detalhe = f"para {conta.get('nome') or conta.get('email')} · " if mostrar_conta else ""
+        detalhe += f"de {m.get('de_email') or m.get('de') or '?'} · {quando}"
+        anexos = m.get("anexos") or []
+        if anexos:
+            detalhe += " · " + ", ".join(anexos)
+        if codigo:
+            detalhe += f" · clique cola {codigo}"
+        b = tk.Label(linha, text=detalhe, font=p.fonte(-6), bg=pai["bg"], fg=t["muted"], anchor="w",
+                     justify="left", wraplength=200, cursor="hand2")
+        b.pack(fill="x")
+        self.descricoes.extend([a, b])
+        if codigo:
+            colar = lambda e: self.colar(codigo, f"código {codigo}")
+        else:
+            colar = lambda e: self.colar(m.get("assunto", ""), f"assunto: {assunto}")
+        for wdg in (linha, a, b):
+            wdg.bind("<Button-1>", colar)
+            wdg.bind("<Enter>", lambda e: a.configure(fg=t["accent"]))
+            wdg.bind("<Leave>", lambda e: a.configure(fg=t["text"]))
+
+    def cartao_conta(self, pai, c):
+        p, t = self.p, self.p.t
+        email = c.get("email", "")
+        msgs = c.get("mensagens") or []
+        borda = tk.Frame(pai, bg=t["border"])
+        borda.pack(fill="x", pady=(0, 8))
+        corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8)
+        corpo.pack(fill="both", padx=1, pady=1)
+        topo = tk.Frame(corpo, bg=t["surface"])
+        topo.pack(fill="x")
+        if not c.get("ok"):
+            est, cor = "offline", t["erro"]
+        elif c.get("total"):
+            est, cor = "recebendo", t["ok"]
+        else:
+            est, cor = "aguardando", t["muted"]
+        oculto = email in self.cfg["emails_ocultos"]
+        olho = tk.Label(topo, text="mostrar" if oculto else "esconder", font=p.fonte(-6), bg=t["surface"],
+                        fg=t["accent"], cursor="hand2")
+        olho.pack(side="right", anchor="n", padx=(6, 0))
+        olho.bind("<Button-1>", lambda e: self.esconder_email(email, not oculto))
+        tk.Label(topo, text=est, font=p.fonte(-6, "bold"), bg=t["surface"], fg=cor).pack(side="right", anchor="n")
+        nome = tk.Label(topo, text=c.get("nome") or email, font=p.fonte(-1, "bold"), bg=t["surface"], fg=t["text"],
+                        anchor="w", cursor="hand2")
+        nome.pack(fill="x")
+        tk.Label(corpo, text=email, font=p.fonte(-4), bg=t["surface"], fg=t["muted"], anchor="w").pack(fill="x")
+        nl = c.get("nao_lidas", 0)
+        tk.Label(corpo, text=f"{c.get('total', 0)} msgs · {nl} não lida{'s' if nl != 1 else ''} · {c.get('pdfs', 0)} PDF",
+                 font=p.fonte(-5), bg=t["surface"], fg=t["muted"], anchor="w").pack(fill="x", pady=(2, 0))
+        if c.get("erro"):
+            tk.Label(corpo, text=c["erro"], font=p.fonte(-5), bg=t["surface"], fg=t["erro"], anchor="w",
+                     justify="left", wraplength=200).pack(fill="x")
+        botoes = tk.Frame(corpo, bg=t["surface"])
+        botoes.pack(fill="x", pady=(6, 0))
+        botoes.columnconfigure((0, 1), weight=1, uniform="b")
+        p.botao(botoes, "Colar e-mail", lambda: self.colar(email, email), "primario", fonte=p.fonte(-4, "bold"),
+                pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ultimo = msgs[0].get("assunto", "") if msgs else ""
+        codigo = achar_codigo(ultimo)
+        if codigo:  # o código fica em destaque; o assunto inteiro vai para a linha de baixo
+            p.botao(botoes, f"Colar {codigo}", lambda: self.colar(codigo, f"código {codigo}"), "primario",
+                    fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
+            p.botao(botoes, "Colar assunto inteiro", lambda: self.colar(ultimo, f"assunto: {ultimo}"),
+                    "icone", fonte=p.fonte(-5), pady=2, padx=4).grid(row=1, column=0, columnspan=2,
+                                                                     sticky="ew", pady=(4, 0))
+        elif ultimo:
+            p.botao(botoes, "Colar assunto", lambda: self.colar(ultimo, f"assunto: {ultimo}"),
+                    fonte=p.fonte(-4), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
+        else:
+            tk.Label(botoes, text="sem e-mails", font=p.fonte(-5), bg=t["surface"], fg=t["muted"]).grid(
+                row=0, column=1)
+        if msgs:
+            aberto = email in self.contas_abertas
+            mostrar = msgs if aberto else msgs[:1]
+            for m in mostrar:
+                self.mensagem_email(corpo, m, c, False)
+            if len(msgs) > 1:
+                mais = tk.Label(corpo, text="Mostrar menos" if aberto else f"Ver mais {len(msgs) - 1}",
+                                font=p.fonte(-5), bg=t["surface"], fg=t["accent"], anchor="w", cursor="hand2")
+                mais.pack(fill="x", pady=(4, 0))
+                mais.bind("<Button-1>", lambda e: self.alternar_conta(email))
+        nome.bind("<Button-1>", lambda e: self.alternar_conta(email))
+
+    def esconder_email(self, email, esconder=True):
+        ocultos = self.cfg["emails_ocultos"]
+        if esconder and email not in ocultos:
+            ocultos.append(email)
+            self.status(f"{email} escondido. Para ver de novo: ⋯ → Mostrar contas escondidas.", "ok")
+        elif not esconder and email in ocultos:
+            ocultos.remove(email)
+            self.status(f"{email} voltou para a lista.", "ok")
+        self.p.salvar()
+        self.construir()
+
+    def alternar_ocultos(self):
+        self.mostrar_ocultos = not self.mostrar_ocultos
+        self.construir()
+
+    def mostrar_todos_emails(self):
+        self.cfg["emails_ocultos"] = []
+        self.mostrar_ocultos = False
+        self.p.salvar()
+        self.construir()
+        self.status("Todas as contas de e-mail voltaram para a lista.", "ok")
+
+    def emails_visiveis(self):
+        """Contas de e-mail que não foram escondidas (as da API)."""
+        d = self.p.email_dados
+        if not d:
+            return []
+        return [c for c in d["contas"] if c.get("email") not in self.cfg["emails_ocultos"]]
+
+    def alternar_conta(self, email):
+        if email in self.contas_abertas:
+            self.contas_abertas.discard(email)
+        else:
+            self.contas_abertas.add(email)
+        self.construir()
+
+    def construir_emails(self):
+        p, t, w = self.p, self.p.t, self.win
+        if not self.cfg.get("email_token"):
+            return self.form_email()
+        self.lbl_email_sub = tk.Label(w, text=self.texto_estado_email(), font=p.fonte(-5), bg=t["bg"],
+                                      fg=t["muted"] if p.email_ok else t["erro"], anchor="w", justify="left",
+                                      wraplength=260)
+        self.lbl_email_sub.pack(fill="x", padx=14, pady=(2, 6))
+        so_livres = self.cfg.get("emails_so_livres", True)
+        topo = tk.Frame(w, bg=t["bg"])
+        topo.pack(fill="x", padx=14, pady=(0, 8))
+        topo.columnconfigure((0, 1), weight=1, uniform="e")
+        p.botao(topo, "⟳ Atualizar (sem conta)", self.atualizar_livres, "primario",
+                fonte=p.fonte(-3, "bold"), pady=5).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(topo, "Mostrar todos" if so_livres else "Só sem conta", self.alternar_so_livres,
+                fonte=p.fonte(-4), pady=5).grid(row=0, column=1, sticky="ew")
+
+        barra = tk.Frame(w, bg=t["bg"])
+        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
+        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
+        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+
+        def largura(lw):
+            for lbl in self.descricoes:
+                lbl.configure(wraplength=max(80, lw - 60))
+            self.lbl_status.configure(wraplength=max(100, lw - 30))
+            self.lbl_email_sub.configure(wraplength=max(100, lw - 20))
+
+        lista = p.lista_rolavel(w, largura)
+        d = p.email_dados
+        if d is None:
+            tk.Label(lista, text="Carregando…" if p.email_estado in ("", "conectando…") else p.email_estado,
+                     font=p.fonte(-2), bg=t["bg"], fg=t["muted"]).pack(pady=30)
+            self.status(self.status_txt, self.status_tipo)
+            return
+        ocultas = [c for c in d["contas"] if c.get("email") in self.cfg["emails_ocultos"]]
+        cs = [c for c in d["contas"] if c not in ocultas]
+        todas = [(m, c) for c in cs for m in (c.get("mensagens") or [])]  # chegadas: de todos, por causa dos códigos
+        usados = self.emails_com_conta()
+        n_usados = sum(1 for c in cs if (c.get("email") or "").strip().lower() in usados)
+        if so_livres:
+            cs = [c for c in cs if (c.get("email") or "").strip().lower() not in usados]
+        on = sum(1 for c in cs if c.get("ok"))
+        total = sum(c.get("total", 0) for c in cs)
+        nl = sum(c.get("nao_lidas", 0) for c in cs)
+        tk.Label(lista, text=f"{on}/{len(cs)} online · {total} msgs · {nl} não lidas", font=p.fonte(-4, "bold"),
+                 bg=t["bg"], fg=t["text"], anchor="w").pack(fill="x", pady=(0, 6))
+
+        recentes = sorted((x for x in todas if x[0].get("data")), key=lambda x: x[0]["data"], reverse=True)[:5]
+        tk.Label(lista, text="Chegadas recentes", font=p.fonte(-2, "bold"), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x")
+        if recentes:
+            caixa = tk.Frame(lista, bg=t["bg"])
+            caixa.pack(fill="x", pady=(0, 10))
+            for m, c in recentes:
+                self.mensagem_email(caixa, m, c, True)
+        else:
+            tk.Label(lista, text="Nenhuma chegada ainda", font=p.fonte(-5), bg=t["bg"], fg=t["muted"],
+                     anchor="w").pack(fill="x", pady=(0, 10))
+
+        titulo = (f"E-mails sem conta · {len(cs)}" + (f" ({n_usados} já usados escondidos)" if n_usados else "")
+                  if so_livres else "Contas")
+        tk.Label(lista, text=titulo, font=p.fonte(-2, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(
+            fill="x", pady=(0, 4))
+        for c in cs:
+            self.cartao_conta(lista, c)
+        if not cs:
+            vazio = ("Todos os e-mails já foram usados para criar conta. Toque em Mostrar todos para ver." if
+                     so_livres and n_usados else
+                     "Todas as contas estão escondidas." if ocultas else "Nenhuma conta.")
+            tk.Label(lista, text=vazio, font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left",
+                     wraplength=240).pack(fill="x", pady=(0, 8))
+        if ocultas:
+            n = len(ocultas)
+            link = tk.Label(lista, text=(f"Esconder de novo as {n} escondidas" if self.mostrar_ocultos else
+                                         f"{n} conta{'s' if n != 1 else ''} escondida{'s' if n != 1 else ''} · ver"),
+                            font=p.fonte(-5, "bold"), bg=t["bg"], fg=t["accent"], anchor="w", cursor="hand2")
+            link.pack(fill="x", pady=(0, 6))
+            link.bind("<Button-1>", lambda e: self.alternar_ocultos())
+            if self.mostrar_ocultos:
+                for c in ocultas:
+                    self.cartao_conta(lista, c)
+        tk.Label(lista, text="Colar e-mail e clicar numa mensagem colam no emulador, fazendo antes a gravação "
+                 "em uso. Se o assunto tiver um código, o clique cola só o código.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w", justify="left",
+                 wraplength=240).pack(fill="x", pady=(4, 8))
+        self.status(self.status_txt, self.status_tipo)
+
+    # --- tecla de atalho da gravação
+
+    def editar_atalho(self, pasta, nome):
+        p, t = self.p, self.p.t
+        caminho = arquivo_gravacao(pasta, nome)
+        try:
+            g = ler_gravacao(caminho)
+        except (OSError, ValueError) as e:
+            self.status(f"Não consegui ler {nome}: {e}", "erro")
+            return
+        chave = ("grav", pasta, nome)
+        atalho, capturando = [g["atalho"]], [False]
+        d = tk.Toplevel(self.win, bg=t["bg"], padx=18, pady=16)
+        d.title("Tecla da gravação")
+        d.attributes("-topmost", True)
+        d.transient(self.win)
+        d.geometry(f"+{self.win.winfo_rootx() + 10}+{self.win.winfo_rooty() + 60}")
+        tk.Label(d, text="Tecla de atalho", font=p.fonte(2, "bold"), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x")
+        tk.Label(d, text=f"Gravação: {nome}  ·  pasta {pasta}", font=p.fonte(-4), bg=t["bg"], fg=t["muted"],
+                 anchor="w", justify="left", wraplength=300).pack(fill="x", pady=(2, 10))
+
+        linha_tecla = tk.Frame(d, bg=t["bg"])
+        linha_tecla.pack(fill="x")
+        btn_tecla = p.botao(linha_tecla, "", lambda: iniciar(), "neutro", fonte=p.fonte(-2, "bold"),
+                            padx=12, pady=4)
+        btn_tecla.pack(side="left")
+        p.botao(linha_tecla, "Nenhuma", lambda: limpar(), "icone", fonte=p.fonte(-4), padx=6,
+                pady=4).pack(side="left", padx=(4, 0))
+        aviso = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left",
+                         wraplength=300)
+        aviso.pack(fill="x", pady=(4, 10))
+
+        tk.Label(d, text="Ao apertar a tecla:", font=p.fonte(-2), bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(fill="x")
+        var_acao = tk.StringVar(value=g["acao"])
+        for valor, texto in (("replay", "Fazer o replay desta gravação (de novo = parar)"),
+                             ("usar", "Usar esta gravação antes das mensagens")):
+            tk.Radiobutton(d, text=texto, value=valor, variable=var_acao, font=p.fonte(-3), bg=t["bg"],
+                           fg=t["text"], selectcolor=t["input"], activebackground=t["bg"],
+                           activeforeground=t["text"], bd=0, highlightthickness=0, anchor="w",
+                           justify="left", wraplength=300).pack(fill="x", pady=(2, 0))
+
+        def mostrar():
+            btn_tecla.label.configure(text=atalho[0]["nome"] if atalho[0] else "Clique para escolher")
+
+        def iniciar():
+            capturando[0] = True
+            p.parar_atalhos()  # senão a própria tecla dispararia a mensagem ou gravação dela
+            btn_tecla.label.configure(text="Aperte a tecla…")
+            aviso.configure(text="Aperte a tecla ou combinação (ex.: F5, Num 1, Ctrl+1). Esc cancela.",
+                            fg=t["muted"])
+            d.focus_force()
+
+        def terminar():
+            capturando[0] = False
+            p.registrar_atalhos()
+            mostrar()
+
+        def limpar():
+            atalho[0] = None
+            aviso.configure(text="Esta gravação vai ficar sem tecla.", fg=t["muted"])
+            if capturando[0]:
+                terminar()
+            mostrar()
+
+        def tecla(e):
+            if not capturando[0]:
+                return None
+            if e.keysym == "Escape":
+                aviso.configure(text="")
+                terminar()
+                return "break"
+            novo, erro = atalho_do_evento(e)
+            if erro:
+                aviso.configure(text=erro, fg=t["erro"])
+            elif novo:
+                atalho[0] = novo
+                dono = p.dono_atalho(novo["nome"], exceto=chave)
+                aviso.configure(fg=t["muted"], text=(
+                    f"{novo['nome']} estava {p.descrever_dono(dono)}. Ao salvar, ela fica sem tecla."
+                    if dono else f"Tecla escolhida: {novo['nome']}."))
+                terminar()
+            return "break"
+
+        def ao_fechar(e):
+            if e.widget is d and capturando[0]:  # fechou no meio da escolha: religa os atalhos
+                capturando[0] = False
+                p.registrar_atalhos()
+
+        def salvar(e=None):
+            if capturando[0] and e is not None:
+                return tecla(e)
+            if atalho[0]:
+                dono = p.dono_atalho(atalho[0]["nome"], exceto=chave)
+                if dono:
+                    p.tirar_atalho(dono)
+            try:
+                escrever_passos(caminho, g["passos"], atalho[0], var_acao.get())
+            except OSError as ex:
+                aviso.configure(text=f"Não consegui salvar: {ex}", fg=t["erro"])
+                return "break"
+            d.destroy()
+            self.mudou()
+            if atalho[0]:
+                o_que = "faz o replay de" if var_acao.get() == "replay" else "coloca em uso"
+                self.status(f"{atalho[0]['nome']} {o_que} {nome}.", "ok")
+            else:
+                self.status(f"{nome} ficou sem tecla.")
+            return "break"
+
+        def esc(e):
+            if capturando[0]:
+                return tecla(e)
+            d.destroy()
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x", pady=(12, 0))
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True,
+                                                                     padx=(0, 6))
+        p.botao(linha, "Salvar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        mostrar()
+        d.bind("<KeyPress>", tecla)
+        d.bind("<Destroy>", ao_fechar)
+        d.bind("<Control-Return>", salvar)
+        d.bind("<Escape>", esc)
+        d.grab_set()
+        d.after(150, iniciar if not atalho[0] else (lambda: None))
+        return d
+
+    # --- menus e diálogo de nome
+
+    def menu_geral(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="Nova pasta…", command=self.nova_pasta)
+        m.add_command(label="Importar gravações…", command=self.importar)
+        m.add_command(label="Abrir a pasta das gravações", command=self.abrir_pasta)
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def menu_espera(self, widget):
+        m = self.p.novo_menu()
+        self.var_espera = tk.IntVar(value=self.cfg["espera_passos_ms"])
+        for ms, rotulo in ESPERAS:
+            m.add_radiobutton(label=rotulo, value=ms, variable=self.var_espera,
+                              command=lambda ms=ms: self.p.mudar_espera(ms))
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def menu_pasta(self, e, pasta, nomes):
+        m = self.p.novo_menu()
+        m.add_command(label="Gravar nova aqui", command=lambda: self.botao_gravar(pasta))
+        m.add_command(label="Renomear pasta…", command=lambda: self.renomear_pasta(pasta))
+        m.add_separator()
+        m.add_command(label="Apagar pasta", command=lambda: self.apagar_pasta(pasta, nomes))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def menu_gravacao(self, e, pasta, nome):
+        m = self.p.novo_menu()
+        em_uso = self.cfg.get("gravacao_ativa") == [pasta, nome]
+        m.add_command(label="Parar de usar" if em_uso else "Usar antes das mensagens",
+                      command=lambda: self.usar(pasta, nome))
+        m.add_command(label="▶ Replay", command=lambda: self.repetir(pasta, nome))
+        m.add_command(label="Testar até a caixa", command=lambda: self.testar(pasta, nome))
+        m.add_separator()
+        m.add_command(label="Tecla de atalho…", command=lambda: self.editar_atalho(pasta, nome))
+        m.add_command(label="Renomear…", command=lambda: self.renomear(pasta, nome))
+        outras = [p for p, _ in listar_gravacoes() if p != pasta]
+        if outras:
+            sub = self.p.novo_menu()
+            for destino in outras:
+                sub.add_command(label=destino, command=lambda d=destino: self.mover(pasta, nome, d))
+            m.add_cascade(label="Mover para", menu=sub)
+        m.add_command(label="Duplicar", command=lambda: self.duplicar(pasta, nome))
+        m.add_command(label="Exportar cópia…", command=lambda: self.exportar(pasta, nome))
+        m.add_separator()
+        m.add_command(label="Apagar", command=lambda: self.apagar(pasta, nome))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def pedir_nome(self, titulo, rotulo, inicial, aceitar, pastas=None, pasta_inicial=None,
+                   txt_cancelar="Cancelar", ao_cancelar=None):
+        """Pergunta um nome (e uma pasta). aceitar(nome, pasta) devolve um erro em texto ou None."""
+        p, t = self.p, self.p.t
+        d = tk.Toplevel(self.win, bg=t["bg"], padx=18, pady=16)
+        d.title(titulo)
+        d.attributes("-topmost", True)
+        d.transient(self.win)
+        d.geometry(f"+{self.win.winfo_rootx() + 10}+{self.win.winfo_rooty() + 60}")
+        tk.Label(d, text=titulo, font=p.fonte(2, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(fill="x")
+        tk.Label(d, text=rotulo, font=p.fonte(-3), bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", pady=(8, 2))
+        moldura = tk.Frame(d, bg=t["accent"])
+        moldura.pack(fill="x")
+        var = tk.StringVar(value=inicial)
+        ent = tk.Entry(moldura, textvariable=var, font=p.fonte(), bg=t["input"], fg=t["text"], width=24,
+                       insertbackground=t["text"], relief="flat", bd=0, highlightthickness=0)
+        ent.pack(fill="x", padx=1, pady=1, ipady=6, ipadx=6)
+        var_pasta = None
+        if pastas:
+            tk.Label(d, text="Pasta", font=p.fonte(-3), bg=t["bg"], fg=t["muted"], anchor="w").pack(
+                fill="x", pady=(10, 2))
+            var_pasta = tk.StringVar(value=pasta_inicial)
+            om = tk.OptionMenu(d, var_pasta, *pastas)
+            om.configure(font=p.fonte(-1), bg=t["surface"], fg=t["text"], activebackground=t["hover"],
+                         activeforeground=t["text"], highlightthickness=1, highlightbackground=t["border"],
+                         relief="flat", anchor="w", bd=0)
+            om["menu"].configure(font=p.fonte(-1), bg=t["surface"], fg=t["text"],
+                                 activebackground=t["accent"], activeforeground=t["on_accent"])
+            om.pack(fill="x")
+        erro = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w", justify="left",
+                        wraplength=280)
+        erro.pack(fill="x", pady=(6, 8))
+
+        def ok(e=None):
+            try:
+                msg = aceitar(var.get(), var_pasta.get() if var_pasta else None)
+            except OSError as ex:
+                msg = f"Não consegui: {ex}"
+            if msg:
+                erro.configure(text=msg)
+            else:
+                d.destroy()
+            return "break"
+
+        def cancelar(e=None):
+            d.destroy()
+            if ao_cancelar:
+                ao_cancelar()
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, txt_cancelar, cancelar, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        p.botao(linha, "Salvar", ok, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", cancelar)
+        d.protocol("WM_DELETE_WINDOW", cancelar)
+        d.grab_set()
+        ent.focus_set()
+        ent.select_range(0, "end")
+        return d
+
+    # --- montagem
+
+    def linha_pasta(self, pai, pasta, nomes):
+        p, t = self.p, self.p.t
+        fechada = pasta in self.cfg["pastas_fechadas"]
+        sel = pasta == self.pasta_sel
+        lbl = tk.Label(pai, text=f"{'▸' if fechada else '▾'}  {pasta}   ({len(nomes)})", cursor="hand2",
+                       font=p.fonte(-2, "bold"), bg=t["bg"], fg=t["accent"] if sel else t["text"],
+                       anchor="w", padx=4, pady=4)
+        lbl.pack(fill="x", pady=(6, 2))
+        lbl.bind("<Enter>", lambda e: lbl.configure(bg=t["hover"]))
+        lbl.bind("<Leave>", lambda e: lbl.configure(bg=t["bg"]))
+        lbl.bind("<Button-1>", lambda e: self.alternar_pasta(pasta))
+        lbl.bind("<Button-3>", lambda e: self.menu_pasta(e, pasta, nomes))
+        lbl.bind("<Button-2>", lambda e: self.menu_pasta(e, pasta, nomes))
+        if not nomes and not fechada:
+            tk.Label(pai, text="vazia: botão direito → Gravar nova aqui", font=p.fonte(-6), bg=t["bg"],
+                     fg=t["muted"], anchor="w").pack(fill="x", padx=(22, 0))
+
+    def linha_gravacao(self, pai, pasta, nome):
+        p, t = self.p, self.p.t
+        em_uso = self.cfg.get("gravacao_ativa") == [pasta, nome]
+        tocando = self.repetindo == [pasta, nome]
+        atalho, acao = None, "replay"
+        try:
+            g = ler_gravacao(arquivo_gravacao(pasta, nome))
+            desc, atalho, acao = descrever_passos(g["passos"]), g["atalho"], g["acao"]
+        except (OSError, ValueError):
+            desc = "arquivo com problema"
+        if atalho:
+            desc = f"tecla {atalho['nome']}: {'replay' if acao == 'replay' else 'usar'} · " + desc
+        borda = tk.Frame(pai, bg=t["accent"] if em_uso else t["border"])
+        borda.pack(fill="x", pady=(0, 6), padx=(12, 0))
+        corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8, cursor="hand2")
+        corpo.pack(fill="both", padx=1, pady=1)
+        play = p.botao(corpo, "■" if tocando else "▶", lambda: self.repetir(pasta, nome),
+                       "primario" if tocando else "neutro", fonte=p.fonte(-2), padx=10, pady=2)
+        play.pack(side="right", anchor="n", padx=(8, 0))
+        if atalho:
+            tk.Label(corpo, text=atalho["nome"], font=p.fonte(-5, "bold"), bg=t["badge_bg"], fg=t["badge_fg"],
+                     padx=5, pady=1).pack(side="right", anchor="n", padx=(6, 0), pady=(3, 0))
+        titulo = tk.Label(corpo, text=("● " if em_uso else "○ ") + nome, cursor="hand2", anchor="w",
+                          font=p.fonte(-1, "bold" if em_uso else "normal"), bg=t["surface"],
+                          fg=t["accent"] if em_uso else t["text"], justify="left")
+        titulo.pack(fill="x")
+        sub = tk.Label(corpo, text=("em uso · " if em_uso else "") + desc, font=p.fonte(-6), bg=t["surface"],
+                       fg=t["muted"], anchor="w", justify="left", wraplength=180, cursor="hand2")
+        sub.pack(fill="x")
+        self.descricoes.append(sub)
+        superficie = [corpo, titulo, sub]
+
+        def pintar(cor):
+            for w in superficie:
+                w.configure(bg=cor)
+
+        def sair(e):
+            if self.win.winfo_containing(e.x_root, e.y_root) not in superficie:
+                pintar(t["surface"])
+
+        for w in superficie:
+            w.bind("<Enter>", lambda e: pintar(t["hover"]))
+            w.bind("<Leave>", sair)
+            w.bind("<Button-1>", lambda e: self.usar(pasta, nome))
+            w.bind("<Button-3>", lambda e: self.menu_gravacao(e, pasta, nome))
+            w.bind("<Button-2>", lambda e: self.menu_gravacao(e, pasta, nome))
+
+    def construir(self):
+        p, t, w = self.p, self.p.t, self.win
+        if not w.winfo_exists():
+            return
+        for c in w.winfo_children():
+            if not isinstance(c, (tk.Toplevel, tk.Menu)):
+                c.destroy()
+        self.descricoes = []
+        w.configure(bg=t["bg"])
+
+        self.construido_em = time.monotonic()
+        aba = "gravacoes" if self.gravacao else self.cfg.get("aba_direita", "gravacoes")
+        cab = tk.Frame(w, bg=t["bg"])
+        cab.pack(fill="x", padx=14, pady=(12, 0))
+        menus = {"gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
+                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos}
+        mais = p.botao(cab, "⋯", lambda: menus.get(aba, self.menu_geral)(mais), "icone", fonte=p.fonte(2),
+                       padx=4, pady=0)
+        mais.pack(side="right", anchor="n")  # empacotado antes das abas: nunca fica de fora da janela
+        abas = tk.Frame(cab, bg=t["border"], padx=1, pady=1)
+        abas.pack(side="left", fill="x", expand=True)
+        abas.columnconfigure((0, 1, 2), weight=1, uniform="aba")
+        for n, (chave, nome) in enumerate(ABAS):  # duas linhas de três
+            on = chave == aba
+            lbl = tk.Label(abas, text=nome, font=p.fonte(-3, "bold" if on else "normal"), padx=3, pady=4,
+                           bg=t["badge_bg"] if on else t["surface"], fg=t["badge_fg"] if on else t["muted"],
+                           cursor="hand2")
+            lbl.grid(row=n // 3, column=n % 3, sticky="nsew", padx=(0 if n % 3 == 0 else 1, 0),
+                     pady=(0 if n < 3 else 1, 0))
+            lbl.bind("<Button-1>", lambda e, c=chave: self.mudar_aba(c))
+        construtores = {"emails": self.construir_emails, "senhas": self.construir_senhas,
+                        "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos}
+        if aba in construtores:
+            return construtores[aba]()
+        ativa = self.cfg.get("gravacao_ativa")
+        sub = f"Em uso: {ativa[1]}" if ativa else "Nenhuma em uso: clique numa para usar"
+        self.lbl_sub = tk.Label(w, text=sub, font=p.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w",
+                                justify="left", wraplength=240)
+        self.lbl_sub.pack(fill="x", padx=14, pady=(2, 10))
+
+        barra = tk.Frame(w, bg=t["bg"])
+        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
+        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
+        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left",
+                                   wraplength=240)
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1, 2), weight=1, uniform="a")
+        g = self.gravacao
+        if g:
+            p.botao(acoes, ("● Gravando" if g.pronto else "Preparando…") + " · cancelar", self.botao_gravar,
+                    pady=6).grid(row=0, column=0, columnspan=3, sticky="ew")
+            p.botao(acoes, "Texto aqui", self.texto_aqui, "primario", fonte=p.fonte(-2, "bold"), pady=8).grid(
+                row=1, column=0, sticky="ew", padx=(0, 6), pady=(6, 0))
+            p.botao(acoes, "Desfazer", self.desfazer, fonte=p.fonte(-2), pady=8).grid(
+                row=1, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
+            p.botao(acoes, "Concluir", self.concluir, fonte=p.fonte(-2), pady=8).grid(
+                row=1, column=2, sticky="ew", pady=(6, 0))
+        else:
+            p.botao(acoes, "● Gravar nova", lambda: self.botao_gravar(), "primario",
+                    fonte=p.fonte(-1, "bold"), pady=8).grid(row=0, column=0, columnspan=2, sticky="ew",
+                                                          padx=(0, 6))
+            p.botao(acoes, "+ Pasta", self.nova_pasta, fonte=p.fonte(-1), pady=8).grid(
+                row=0, column=2, sticky="ew")
+        espera = p.botao(acoes, f"Espera mínima entre passos: {rotulo_espera(self.cfg['espera_passos_ms']).split(' (')[0]}  ▾",
+                         lambda: self.menu_espera(espera), "icone", fonte=p.fonte(-4), pady=4)
+        espera.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+
+        def largura(lw):
+            for lbl in self.descricoes:
+                lbl.configure(wraplength=max(80, lw - 90))
+            self.lbl_status.configure(wraplength=max(100, lw - 30))
+            self.lbl_sub.configure(wraplength=max(100, lw - 20))
+
+        lista = p.lista_rolavel(w, largura)
+        try:
+            pastas = listar_gravacoes()
+        except OSError as e:
+            pastas = []
+            self.status_txt, self.status_tipo = f"Não consegui ler as gravações: {e}", "erro"
+        for pasta, nomes in pastas:
+            self.linha_pasta(lista, pasta, nomes)
+            if pasta not in self.cfg["pastas_fechadas"]:
+                for nome in nomes:
+                    self.linha_gravacao(lista, pasta, nome)
+        tk.Label(lista, text="Clique: usar antes das mensagens · ▶ replay · botão direito: tecla de atalho, "
+                 "renomear, mover, duplicar, apagar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=240).pack(fill="x", pady=(8, 8))
+        self.status(self.status_txt, self.status_tipo)
+
+
+def main(tudo=False):
+    tudo = tudo or "--tudo" in sys.argv[1:]
+    if WINDOWS:
+        try:  # texto nítido em telas com escala > 100%
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    instalar_registro_erros(root)
+    registrar(f"painel aberto{' (IniciarTudo)' if tudo else ''}")
+    try:
+        Painel(root, tudo)
+        root.mainloop()
+    except Exception:
+        registrar("ERRO fatal: o painel fechou", sys.exc_info())
+        raise
+
+
+if __name__ == "__main__":
+    main()

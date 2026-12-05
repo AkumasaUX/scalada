@@ -1,0 +1,8 @@
+{
+  "proxies": "",
+  "proxy_idx": -1,
+  "adb": "adb",
+  "ip": "127.0.0.1",
+  "porta": "5555",
+  "usar_root": true
+}
