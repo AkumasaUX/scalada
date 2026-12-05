@@ -5483,6 +5483,16 @@ class PainelGravacoes:
         m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
         self.popup(m, widget)
 
+    @staticmethod
+    def dominio_de(email):
+        """"gmail.com" de "fulano@gmail.com" ("sem e-mail" se não houver @)."""
+        return email.rsplit("@", 1)[1].strip().lower() if "@" in email else "sem e-mail"
+
+    def filtrar_dominio(self, dominio):
+        self.cfg["contas_dominio"] = dominio
+        self.p.salvar()
+        self.construir()
+
     def construir_contas(self):
         if self.assist:
             return self.construir_assistente()
@@ -5504,6 +5514,24 @@ class PainelGravacoes:
         p.botao(linha2, "🗑 Excluir contas…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
             row=0, column=1, sticky="ew")
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        # Separadas pelo fim do e-mail (gmail.com, outlook.com...): um botão por grupo.
+        dominios = {}
+        for c in contas:
+            dominios.setdefault(self.dominio_de(c.get("email", "")), 0)
+            dominios[self.dominio_de(c.get("email", ""))] += 1
+        filtro = self.cfg.get("contas_dominio") or ""
+        if filtro not in dominios:
+            filtro = ""
+        if len(dominios) > 1:
+            grupos = tk.Frame(w, bg=t["bg"])
+            grupos.pack(fill="x", padx=14, pady=(0, 6))
+            grupos.columnconfigure((0, 1), weight=1, uniform="d")
+            opcoes = [("", f"Todas ({n})")] + [(d, f"{d} ({q})") for d, q in sorted(dominios.items())]
+            for k, (d, rotulo) in enumerate(opcoes):
+                p.botao(grupos, rotulo, lambda d=d: self.filtrar_dominio(d),
+                        "primario" if d == filtro else "neutro",
+                        fonte=p.fonte(-4, "bold" if d == filtro else "normal"),
+                        pady=3, padx=4).grid(row=k // 2, column=k % 2, sticky="ew", padx=(0, 4), pady=(0, 4))
         lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
         if not contas:
             tk.Label(lista, text="Nenhuma conta ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
@@ -5511,7 +5539,8 @@ class PainelGravacoes:
             tk.Label(lista, text="Depois de criar uma conta, clique em\n+ Guardar conta.", font=p.fonte(-3),
                      bg=t["bg"], fg=t["muted"]).pack()
         for i, c in enumerate(contas):
-            self.cartao_login(lista, i, c)
+            if not filtro or self.dominio_de(c.get("email", "")) == filtro:
+                self.cartao_login(lista, i, c)
         teclas = self.resumo_teclas()
         self.nota_rodape(lista, (f"Teclas: {teclas}. " if teclas else "") +
                          "Ficam guardadas só neste PC, no textos.json, sem proteção: não mande esse arquivo "
