@@ -1710,11 +1710,30 @@ class Adb:
                 return texto
         return ""
 
+    # Cadastro sem número de celular: sai da tela de telefone e vai para a de e-mail.
+    ROTULOS_EMAIL = {"usar": ("use phone or email", "usar telefone ou e-mail", "usar telefone ou email"),
+                     "aba": ("email", "e-mail")}
+
+    def ir_para_email(self, nos):
+        """Na 1ª tela do cadastro toca em "Use phone or email"; na tela de telefone toca na aba Email.
+        Devolve a tela nova (ou a mesma, se não havia nada a tocar)."""
+        for etapa in ("usar", "aba"):
+            alvo = next((n for n in nos if (n.get("text") or n.get("content-desc") or "").strip().lower()
+                         in self.ROTULOS_EMAIL[etapa] and n.get("selected") != "true"), None)
+            if alvo:
+                self.shell("input", "touchscreen", "tap", str(alvo["x"]), str(alvo["y"]))
+                time.sleep(2.0 if etapa == "usar" else 1.2)
+                nos = self.ler_tela()
+        return nos
+
     def preencher(self, tipo, texto, atraso_s, resumo, avancar):
         """Acha o campo do tipo, toca nele, apaga o que tiver e cola (ou digita) o texto."""
         self.parar.clear()
         nos = self.ler_tela()
         campo = self.achar_campo(nos, tipo)
+        if tipo == "email" and not campo:
+            nos = self.ir_para_email(nos)
+            campo = self.achar_campo(nos, tipo)
         if not campo and any(n.get("focused") == "true" and "EditText" in n.get("class", "")
                              and self.de_outro_tipo(n, tipo) for n in nos):
             self.ui.put(("campo_errado", tipo))  # ex.: a senha iria parar no campo de e-mail
