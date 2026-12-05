@@ -1719,7 +1719,8 @@ class Adb:
         Devolve a tela nova (ou a mesma, se não havia nada a tocar)."""
         for etapa in ("usar", "aba"):
             alvo = next((n for n in nos if (n.get("text") or n.get("content-desc") or "").strip().lower()
-                         in self.ROTULOS_EMAIL[etapa] and n.get("selected") != "true"), None)
+                         in self.ROTULOS_EMAIL[etapa] and n.get("selected") != "true"
+                         and n.get("package") in (self.TIKTOK, TIKTOK_STUDIO)), None)  # só no TikTok
             if alvo:
                 self.shell("input", "touchscreen", "tap", str(alvo["x"]), str(alvo["y"]))
                 time.sleep(2.0 if etapa == "usar" else 1.2)
