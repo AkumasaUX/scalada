@@ -1129,6 +1129,15 @@ def ip_pelo_proxy(proxy, timeout=6):
     return ip if ip != meu_ip_real() else None
 
 
+MESES_INGLES = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                "October", "November", "December")
+
+
+def data_ingles(dia, mes, ano):
+    """Data como o TikTok mostra: "June 14, 1997" (mês pelo nome, em inglês)."""
+    return f"{MESES_INGLES[mes - 1]} {dia}, {ano}"
+
+
 def proxy_responde(proxy, timeout=8):
     """O proxy ainda deixa navegar? (diferente do ip_pelo_proxy, aceita proxy que não troca o IP)."""
     import urllib.request
@@ -1863,9 +1872,11 @@ class Adb:
             out = dict(zip(ordem, sorted(rolos, key=lambda n: n["x"])))
         return out
 
-    @staticmethod
-    def _campo_data(nos):
-        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
+    @classmethod
+    def _campo_data(cls, nos):
+        # Nunca o campo de telefone, e-mail, senha ou código (a data iria parar lá).
+        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"
+                  and not cls.de_outro_tipo(n, "data")]
         return next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
                      " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
                     campos[0] if len(campos) == 1 else None)
@@ -1954,18 +1965,26 @@ class Adb:
                 if faltou:
                     return self.ui.put(("data", False, "não consegui acertar " + ", ".join(faltou)))
             else:
-                campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("enabled") != "false"]
-                campo = next((n for n in campos if re.search(r"birth|nasc|anivers|date|data",
-                              " ".join(n.get(k, "") for k in ("hint", "text", "resource-id")).lower())),
-                             campos[0] if len(campos) == 1 else None)
+                campo = campo_data
                 if not campo:
-                    return self.ui.put(("data", False, "não achei a roleta nem o campo de data na tela"))
+                    return self.ui.put(("data", False, "esta não é a tela da data de nascimento"))
                 self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
                 time.sleep(0.4)
-                self.shell("input", "text", f"{dia:02d}{mes:02d}{ano}")
-                time.sleep(0.5)
-                depois = self._data_do_texto((self._campo_data(self.ler_tela()) or {}).get("text", ""), mes_primeiro)
-                if depois and depois != (dia, mes, ano):  # o campo não aceitou o que foi digitado
+                # Primeiro com o mês pelo nome em inglês ("June 14, 1997"), como o TikTok pede;
+                # se o campo não aceitar, só com números.
+                depois = None
+                for texto in (data_ingles(dia, mes, ano), f"{dia:02d}{mes:02d}{ano}"):
+                    atual = (self._campo_data(self.ler_tela()) or {}).get("text", "")
+                    if atual and atual != campo.get("hint", ""):  # já tinha algo escrito: apaga tudo antes
+                        self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+                        self.tecla(67)  # Delete
+                    self.shell("input", "text", texto.replace(" ", "%s"))
+                    time.sleep(0.5)
+                    escrito = (self._campo_data(self.ler_tela()) or {}).get("text", "")
+                    depois = self._data_do_texto(escrito, mes_primeiro)
+                    if depois == (dia, mes, ano) or (depois is None and escrito.strip()):
+                        break  # certo (ou o campo escreve de um jeito que não dá para ler: aceita)
+                else:
                     return self.ui.put(("data", False, "o campo de data não aceitou a data digitada"))
             botao = ""
             if avancar:
@@ -5536,7 +5555,7 @@ class PainelGravacoes:
             self.senhas_visiveis.clear()
         conta.update(email=a["email"], senha=a["senha"], onde=a["onde"])
         if "data" in a["feitos"]:
-            conta["nascimento"] = "{:02d}/{:02d}/{}".format(*a["data"])
+            conta["nascimento"] = data_ingles(*a["data"])
         self.p.salvar()
 
     def assistente_fazer(self, passo):
@@ -5547,7 +5566,7 @@ class PainelGravacoes:
         if passo == "data":
             dia, mes, ano = a["data"]
             self.p.adb.agendar(self.p.adb.por_data, dia, mes, ano, self.cfg.get("avancar_sozinho", True))
-            self.status(f"Pondo a data {dia:02d}/{mes:02d}/{ano}… não mexa no emulador.")
+            self.status(f"Pondo a data {data_ingles(dia, mes, ano)}… não mexa no emulador.")
         elif passo == "email":
             if not a["email"].strip():
                 self.status("Escolha ou escreva o e-mail primeiro.", "erro")
@@ -5697,7 +5716,7 @@ class PainelGravacoes:
         if not atual:
             resumo = {"email": a["email"], "senha": a["senha"] if feito else "", "codigo": a["codigo"],
                       "bio": a["bio"] if feito else "", "foto": a["foto"] if feito else "",
-                      "data": "{:02d}/{:02d}/{}".format(*a["data"])}[chave]
+                      "data": data_ingles(*a["data"])}[chave]
             if resumo:
                 r = tk.Label(corpo, text=resumo, font=p.fonte(-5), bg=t["surface"], fg=t["muted"], anchor="w",
                              justify="left", wraplength=200)
@@ -5708,7 +5727,7 @@ class PainelGravacoes:
             return
         principal, secundario = None, None
         if chave == "data":
-            tk.Label(corpo, text="{:02d}/{:02d}/{}".format(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
+            tk.Label(corpo, text=data_ingles(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
                      fg=t["text"], anchor="w").pack(fill="x", pady=(2, 2))
             dica = tk.Label(corpo, text="O painel gira a roleta de dia, mês e ano da tela de aniversário. "
                             "Se não der, ponha esta data à mão.", font=p.fonte(-6), bg=t["surface"],
