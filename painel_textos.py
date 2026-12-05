@@ -1153,6 +1153,108 @@ def proxy_responde(proxy, timeout=8):
     return False
 
 
+# ---------------------------------------------------------------- empresa (CNPJ)
+
+DIR_EMPRESA = os.path.join(PASTA, "empresa")  # imagens do comprovante de CNPJ
+
+# Leitor de texto que já vem no Windows 10/11 (Windows.Media.Ocr): lê o texto da imagem, sem internet.
+OCR_PS = r'''param([string]$Caminho)
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and
+  $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Esperar($op, $tipo) { $t = $asTask.MakeGenericMethod($tipo).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; $t.Result }
+$arq = Esperar ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Caminho)) ([Windows.Storage.StorageFile])
+$fluxo = Esperar ($arq.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$dec = Esperar ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($fluxo)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp = Esperar ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$motor = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$res = Esperar ($motor.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+$res.Lines | % { $_.Text }
+'''
+
+
+def ler_texto_imagem(caminho):
+    """Texto da imagem pelo leitor do Windows. Levanta OSError se não der."""
+    if not WINDOWS:
+        raise OSError("o leitor de imagem só funciona no Windows")
+    script = os.path.join(tempfile.gettempdir(), "painel_ocr.ps1")
+    with open(script, "w", encoding="utf-8-sig") as f:
+        f.write(OCR_PS)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                            os.path.abspath(caminho)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise OSError("o leitor de imagem demorou demais")
+    if r.returncode != 0 and not r.stdout.strip():
+        raise OSError("o leitor de imagem do Windows falhou: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    return r.stdout
+
+
+def cnpj_valido(d):
+    """14 dígitos com os dois dígitos verificadores certos."""
+    if not re.fullmatch(r"\d{14}", d) or len(set(d)) == 1:
+        return False
+    for n in (12, 13):
+        pesos = list(range(n - 7, 1, -1)) + list(range(9, 1, -1))
+        soma = sum(int(x) * w for x, w in zip(d[:n], pesos))
+        if int(d[n]) != (0 if soma % 11 < 2 else 11 - soma % 11):
+            return False
+    return True
+
+
+def achar_cnpjs(texto):
+    """CNPJs válidos no texto lido da imagem (o leitor às vezes põe espaço no meio do número)."""
+    achados = []
+    for m in re.finditer(r"\d{2}\s?\.?\s?\d{3}\s?\.?\s?\d{3}\s?/?\s?\d{4}\s?-?\s?\d{2}", texto):
+        d = re.sub(r"\D", "", m.group())
+        if cnpj_valido(d) and d not in achados:
+            achados.append(d)
+    return achados
+
+
+def formatar_cnpj(d):
+    return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+
+
+def dados_do_cnpj(d, timeout=15):
+    """Dados públicos do CNPJ (cadastro da Receita, pela BrasilAPI): [(rótulo, valor)].
+    Levanta OSError sem internet ou se o CNPJ não existir."""
+    import urllib.request
+    import urllib.error
+    try:
+        pedido = urllib.request.Request(f"https://brasilapi.com.br/api/cnpj/v1/{d}",
+                                        headers={"User-Agent": "PainelAcessivel/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(pedido, timeout=timeout) as r:
+            x = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise OSError("CNPJ não encontrado na Receita" if e.code == 404 else f"a consulta respondeu {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"sem internet para consultar o CNPJ ({getattr(e, 'reason', e)})")
+
+    def junta(*partes, sep=", "):
+        return sep.join(str(p).strip() for p in partes if p and str(p).strip())
+    cep = re.sub(r"\D", "", str(x.get("cep") or ""))
+    tel = re.sub(r"\D", "", str(x.get("ddd_telefone_1") or ""))
+    abertura = str(x.get("data_inicio_atividade") or "")
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", abertura):
+        abertura = "/".join(reversed(abertura.split("-")))
+    campos = [("CNPJ", formatar_cnpj(d)), ("Razão social", x.get("razao_social")),
+              ("Nome fantasia", x.get("nome_fantasia")),
+              ("Endereço", junta(junta(x.get("descricao_tipo_de_logradouro"), x.get("logradouro"), sep=" "),
+                                 x.get("numero"), x.get("complemento"))),
+              ("Bairro", x.get("bairro")), ("Cidade", junta(x.get("municipio"), x.get("uf"), sep=" - ")),
+              ("CEP", f"{cep[:5]}-{cep[5:]}" if len(cep) == 8 else cep),
+              ("Telefone", f"({tel[:2]}) {tel[2:]}" if len(tel) >= 10 else tel), ("E-mail", x.get("email")),
+              ("Abertura", abertura), ("Situação", x.get("descricao_situacao_cadastral")),
+              ("Atividade", x.get("cnae_fiscal_descricao"))]
+    return [(k, str(v).strip()) for k, v in campos if v and str(v).strip()]
+
+
 def internet_no_pc(timeout=6):
     import urllib.request
     try:
@@ -3143,7 +3245,9 @@ class Painel:
                 elif msg[0] == "fotos_geradas" and self.pg:
                     self.pg.fotos_geradas(msg[1], msg[2])
                 elif msg[0] == "foto_enviada":
-                    aviso = "Foto no emulador. No app: trocar foto → Galeria, ela é a primeira."
+                    aviso = ("Imagem do CNPJ na galeria do emulador: no TikTok, anexe a primeira da galeria."
+                             if msg[1].startswith("cnpj_") else
+                             "Foto no emulador. No app: trocar foto → Galeria, ela é a primeira.")
                     self.status(aviso, "ok")
                     if self.pg:
                         self.pg.status(aviso, "ok")
@@ -3153,6 +3257,8 @@ class Painel:
                     self.erro_emails(msg[1], msg[2])
                 elif msg[0] == "email_ping" and self.pg:
                     self.pg.resposta_conexao(*msg[1:])
+                elif msg[0] == "empresa" and self.pg:
+                    self.pg.empresa_lida(*msg[1:])
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
                 elif msg[0] == "login":
@@ -4570,7 +4676,7 @@ class Painel:
 # ---------------------------------------------------------------- janela de gravações
 
 ABAS = (("gravacoes", "Gravações"), ("emails", "E-mails"), ("senhas", "Senhas"),
-        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"))
+        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"), ("empresa", "Empresa"))
 DICAS_ABA = {
     "gravacoes": "Clique numa gravação para usá-la antes das mensagens. ▶ faz o replay.",
     "emails": "Colar e-mail, Colar código ou clique num e-mail para colar no emulador.",
@@ -4578,6 +4684,7 @@ DICAS_ABA = {
     "contas": "Guarde o e-mail e a senha de cada conta criada. Os botões colam no emulador.",
     "bio": "Clique numa frase para colar no emulador. Sortear escolhe uma para você.",
     "fotos": "Clique numa foto para mandá-la à galeria do emulador.",
+    "empresa": "Ponha a imagem do comprovante de CNPJ: o painel lê os dados e cada um ganha um botão Colar.",
 }
 
 
@@ -6368,6 +6475,153 @@ class PainelGravacoes:
                          "Botão direito: abrir ou apagar do banco.")
         self.status(self.status_txt, self.status_tipo)
 
+    # --- aba Empresa: comprovante de CNPJ (imagem) → dados com botão Colar
+
+    def construir_empresa(self):
+        p, t, w = self.p, self.p.t, self.win
+        empresas = self.cfg.setdefault("empresas", [])
+        lendo = getattr(self, "lendo_empresa", False)
+        sub = self.subtitulo("Dados da empresa para a conta profissional · "
+                             f"{len(empresas)} empresa{'s' if len(empresas) != 1 else ''}")
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        p.botao(acoes, "Lendo a imagem…" if lendo else "+ Imagem do CNPJ", self.adicionar_empresa, "primario",
+                fonte=p.fonte(-1, "bold"), pady=8).pack(fill="x")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
+        if not empresas:
+            tk.Label(lista, text="Nenhuma empresa ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
+                pady=(40, 4))
+            tk.Label(lista, text="Clique em + Imagem do CNPJ e escolha\no comprovante (PNG ou JPG).",
+                     font=p.fonte(-3), bg=t["bg"], fg=t["muted"]).pack()
+        for i, e in enumerate(empresas):
+            borda = tk.Frame(lista, bg=t["border"])
+            borda.pack(fill="x", pady=(0, 8))
+            corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8)
+            corpo.pack(fill="both", padx=1, pady=1)
+            dados = e.get("dados") or []
+            nome = next((v for k, v in dados if k == "Razão social"), "") or formatar_cnpj(e.get("cnpj", ""))
+            titulo = tk.Label(corpo, text=nome, font=p.fonte(-2, "bold"), bg=t["surface"], fg=t["text"],
+                              anchor="w", justify="left", wraplength=220)
+            titulo.pack(fill="x")
+            self.descricoes.append(titulo)
+            for wdg in (corpo, titulo):
+                wdg.bind("<Button-3>", lambda ev, i=i: self.menu_uma_empresa(ev, i))
+            if e.get("imagem") and os.path.exists(os.path.join(DIR_EMPRESA, e["imagem"])):
+                p.botao(corpo, "Mandar a imagem para a galeria", lambda i=i: self.mandar_cnpj_galeria(i),
+                        "primario", fonte=p.fonte(-4, "bold"), pady=4).pack(fill="x", pady=(6, 4))
+            for rotulo, valor in dados:
+                linha = tk.Frame(corpo, bg=t["surface"])
+                linha.pack(fill="x", pady=(2, 0))
+                p.botao(linha, "Colar", lambda v=valor, r=rotulo: self.colar(v, r, direto=True), "primario",
+                        fonte=p.fonte(-5, "bold"), pady=2, padx=6).pack(side="right", anchor="n", padx=(6, 0))
+                tk.Label(linha, text=rotulo, font=p.fonte(-6), bg=t["surface"], fg=t["muted"],
+                         anchor="w").pack(fill="x")
+                v = tk.Label(linha, text=valor, font=p.fonte(-4), bg=t["surface"], fg=t["text"], anchor="w",
+                             justify="left", wraplength=170)
+                v.pack(fill="x")
+                self.descricoes.append(v)
+        self.nota_rodape(lista, "Use o comprovante verdadeiro (site da Receita Federal → Comprovante de Inscrição "
+                         "e Situação Cadastral). Os dados vêm do cadastro público do CNPJ. Botão direito numa "
+                         "empresa: ler de novo ou apagar.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def menu_empresa(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="+ Imagem do CNPJ…", command=self.adicionar_empresa)
+        m.add_command(label="Abrir a pasta das imagens", command=lambda: self.p.abrir_arquivo(
+            os.makedirs(DIR_EMPRESA, exist_ok=True) or DIR_EMPRESA))
+        m.add_separator()
+        m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def menu_uma_empresa(self, ev, i):
+        m = self.p.novo_menu()
+        m.add_command(label="Ler os dados de novo", command=lambda: self.ler_empresa(i))
+        m.add_command(label="Apagar", command=lambda: self.apagar_empresa(i))
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def adicionar_empresa(self):
+        if getattr(self, "lendo_empresa", False):
+            return
+        caminho = filedialog.askopenfilename(
+            parent=self.win, title="Imagem do comprovante de CNPJ",
+            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Todos os arquivos", "*.*")])
+        if not caminho:
+            return
+        os.makedirs(DIR_EMPRESA, exist_ok=True)
+        nome = f"cnpj_{time.strftime('%Y%m%d_%H%M%S')}.png"  # o TikTok pede PNG
+        destino = os.path.join(DIR_EMPRESA, nome)
+        try:
+            if Image is not None:
+                with Image.open(caminho) as img:
+                    img.convert("RGB").save(destino, "PNG")
+            elif caminho.lower().endswith(".png"):
+                shutil.copyfile(caminho, destino)
+            else:
+                self.status("Sem o Pillow só dá para usar imagem PNG.", "erro")
+                return
+        except Exception as e:
+            self.status(f"Não consegui abrir a imagem: {e}", "erro")
+            return
+        self.cfg.setdefault("empresas", []).append({"imagem": nome, "cnpj": "", "dados": [],
+                                                    "quando": time.strftime("%d/%m/%Y %H:%M")})
+        self.p.salvar()
+        self.ler_empresa(len(self.cfg["empresas"]) - 1)
+
+    def ler_empresa(self, i):
+        e = self.cfg["empresas"][i]
+        self.lendo_empresa = True
+        self.status("Lendo a imagem do CNPJ…")
+        self.construir()
+        fila = self.p.ui
+
+        def trabalho():
+            try:
+                cnpjs = achar_cnpjs(ler_texto_imagem(os.path.join(DIR_EMPRESA, e["imagem"])))
+                if not cnpjs:
+                    return fila.put(("empresa", e, False, "Não achei o número do CNPJ na imagem. Use uma imagem "
+                                                          "mais nítida do comprovante."))
+                try:
+                    dados = dados_do_cnpj(cnpjs[0])
+                except OSError as erro:
+                    dados = [("CNPJ", formatar_cnpj(cnpjs[0]))]
+                    return fila.put(("empresa", e, (cnpjs[0], dados), f"Li o CNPJ, mas {erro}. "
+                                                                      "Botão direito → Ler de novo."))
+                fila.put(("empresa", e, (cnpjs[0], dados), ""))
+            except Exception as erro:
+                registrar("ERRO ao ler a imagem do CNPJ", sys.exc_info())
+                fila.put(("empresa", e, False, f"Não consegui ler a imagem: {erro}"))
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def empresa_lida(self, e, resultado, aviso):
+        self.lendo_empresa = False
+        if resultado:
+            e["cnpj"], e["dados"] = resultado[0], [list(x) for x in resultado[1]]
+            self.p.salvar()
+        self.status(aviso or "Dados da empresa prontos: cada um tem o seu botão Colar.", "erro" if aviso else "ok")
+        if self.cfg.get("aba_direita") == "empresa":
+            self.construir()
+
+    def mandar_cnpj_galeria(self, i):
+        caminho = os.path.join(DIR_EMPRESA, self.cfg["empresas"][i]["imagem"])
+        self.p.adb.agendar(self.p.adb.enviar_foto, caminho)
+        self.status("Mandando a imagem do CNPJ para a galeria do emulador…")
+
+    def apagar_empresa(self, i):
+        e = self.cfg["empresas"][i]
+        nome = next((v for k, v in e.get("dados") or [] if k == "Razão social"), "") or "esta empresa"
+        if not messagebox.askyesno("Apagar", f"Apagar {nome} do painel?", parent=self.win):
+            return
+        try:
+            os.remove(os.path.join(DIR_EMPRESA, e["imagem"]))
+        except OSError:
+            pass
+        del self.cfg["empresas"][i]
+        self.p.salvar()
+        self.construir()
+
     def menu_emails(self, widget):
         m = self.p.novo_menu()
         if self.cfg.get("email_token"):
@@ -7032,7 +7286,8 @@ class PainelGravacoes:
         cab = tk.Frame(w, bg=t["bg"])
         cab.pack(fill="x", padx=14, pady=(12, 0))
         menus = {"gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
-                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos}
+                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos,
+                 "empresa": self.menu_empresa}
         mais = p.botao(cab, "⋯", lambda: menus.get(aba, self.menu_geral)(mais), "icone", fonte=p.fonte(2),
                        padx=4, pady=0)
         mais.pack(side="right", anchor="n")  # empacotado antes das abas: nunca fica de fora da janela
@@ -7048,7 +7303,8 @@ class PainelGravacoes:
                      pady=(0 if n < 3 else 1, 0))
             lbl.bind("<Button-1>", lambda e, c=chave: self.mudar_aba(c))
         construtores = {"emails": self.construir_emails, "senhas": self.construir_senhas,
-                        "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos}
+                        "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos,
+                        "empresa": self.construir_empresa}
         if aba in construtores:
             return construtores[aba]()
         ativa = self.cfg.get("gravacao_ativa")
