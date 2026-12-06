@@ -3008,7 +3008,9 @@ class Adb:
         if not self.cfg.get("emulador_leve", True) or avd in self.cfg.setdefault("leve_android", []):
             return
         self.avisar("Deixando o emulador leve (só desta vez)…")
-        for chave in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        # Só as animações de janela. A de animador (animator_duration_scale) fica ligada: com ela em 0 o TikTok
+        # entra em "reduzir movimento" e páginas dele (como a verificação de segurança) podem não abrir.
+        for chave in ("window_animation_scale", "transition_animation_scale"):
             try:
                 self._rodar(["-s", serial, "shell", "settings", "put", "global", chave, "0"])
             except AdbErro:
@@ -3197,8 +3199,15 @@ class Adb:
             ex.shutdown(wait=False, cancel_futures=True)
         return bons
 
+    def _tirar_proxy(self):
+        """Apaga o proxy de vez. (Antes gravava ":0", que o TikTok pode ler como um proxy na porta 0 e não carregar a página
+        de verificação de segurança do app.)"""
+        for chave in ("http_proxy", "global_http_proxy_host", "global_http_proxy_port",
+                      "global_http_proxy_exclusion_list", "global_proxy_pac_url"):
+            self.shell("settings", "delete", "global", chave)
+
     def remover_proxy(self):
-        self.shell("settings", "put", "global", "http_proxy", ":0")
+        self._tirar_proxy()
         self.ui.put(("proxy", "removido"))
 
     def vigiar_proxy(self):
@@ -3213,7 +3222,7 @@ class Adb:
         try:
             if self.proxy_no_emulador() != atual:
                 return  # trocaram o proxy enquanto testava
-            self.shell("settings", "put", "global", "http_proxy", ":0")
+            self._tirar_proxy()
         except AdbErro:
             return
         registrar(f"proxy {atual} parou de funcionar: tirado do emulador (voltou à internet do PC)")
