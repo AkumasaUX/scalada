@@ -2051,6 +2051,10 @@ class Adb:
             digitado = True
         return False, "o login pelo site não terminou a tempo. Termine no Chrome e clique de novo"
 
+    MSG_VERIFICACAO = ("o TikTok pediu a verificação de segurança de \"login suspeito\", e no emulador essa "
+                       "página fica em branco (é uma proteção do próprio TikTok). Tente de novo mais tarde; contas "
+                       "que já entraram ficam entradas, não saia delas")
+
     def _resultado_login_app(self, espera_s=40):
         """Depois do Log in no app: "ok" (entrou), "branca" (verificação de segurança em branco) ou
         "sem_codigo" (pediu código e não veio). Pede o código na caixinha se o app pedir."""
@@ -2120,9 +2124,7 @@ class Adb:
                         return self.ui.put(("login", True, botao))
                     self.shell("am", "force-stop", self.TIKTOK)  # a tela branca não deixa voltar
                     if pelo_site:
-                        return self.ui.put(("login", False, "entrei pelo site, mas o app pediu a verificação de "
-                                                            "novo. Se o site estava com outra conta, saia dela "
-                                                            "no Chrome e clique de novo"))
+                        return self.ui.put(("login", False, self.MSG_VERIFICACAO))
                     self.ui.put(("login_aviso", "O app pediu a verificação de segurança (que fica branca no "
                                                 "emulador). Entrando pelo site no Chrome…"))
                     ok, detalhe = self._entrar_pelo_site(email, senha)
@@ -2140,7 +2142,19 @@ class Adb:
                     self._tocar_botao_login()
                     time.sleep(3)
                     continue
-                if email_feito:  # esperando a tela da senha
+                if email_feito:  # esperando a tela da senha (ou do código, ou a verificação)
+                    if "SparkActivity" in self._foco() and not any(
+                            n.get("text") or n.get("content-desc") for n in nos if n.get("package") == self.TIKTOK):
+                        return self.ui.put(("login", False, self.MSG_VERIFICACAO))
+                    campo = self._campo_codigo([n for n in nos if n.get("package") == self.TIKTOK])
+                    if campo:  # entrar com código do e-mail em vez da senha
+                        if not self._pedir_codigo(campo, "app"):
+                            return self.ui.put(("login", False, "o app pediu o código e ele não veio"))
+                        resultado = self._resultado_login_app()
+                        if resultado == "ok":
+                            return self.ui.put(("login", True, ""))
+                        return self.ui.put(("login", False, self.MSG_VERIFICACAO if resultado == "branca"
+                                            else "o app pediu o código e ele não veio"))
                     time.sleep(1.5)
                     continue
                 alvo = None
