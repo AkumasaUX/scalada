@@ -1019,20 +1019,22 @@ def instalar_registro_erros(root):
 
 
 def achar_adb(configurado=""):
+    """O adb do Android SDK vem antes do que estiver no PATH: o emulador usa o do SDK, e dois adb de versões
+    diferentes (ex.: o que vem com o scrcpy) derrubam o servidor um do outro, o que corta a gravação."""
     if configurado and os.path.isfile(configurado):
         return configurado
-    no_path = shutil.which("adb")
-    if no_path:
-        return no_path
     candidatos = [
         os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
         os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
         os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
     ]
+    for raiz in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        if os.environ.get(raiz):
+            candidatos.insert(0, os.path.join(os.environ[raiz], "platform-tools", "adb.exe" if WINDOWS else "adb"))
     for c in candidatos:
         if os.path.isfile(c):
             return c
-    return "adb"
+    return shutil.which("adb") or "adb"
 
 
 def achar_emulador(configurado="", adb=""):
@@ -1569,7 +1571,9 @@ class Adb:
 
     def gravar_toques(self, parar):
         """Roda numa thread própria até `parar` ser ligado. Manda para a janela:
-        ("grav_pronto",), ("grav_toque", x, y, t), ("grav_tecla", codigo, t) e ("grav_erro", msg)."""
+        ("grav_pronto",), ("grav_toque", x, y, t), ("grav_tecla", codigo, t) e ("grav_erro", msg).
+        Se a ligação com o emulador cair no meio (adb reiniciado, emulador lento), reconecta sozinha e
+        continua: os passos já gravados ficam na janela."""
         try:
             serial = self._serial()
             telas = self._telas_toque()
@@ -1577,17 +1581,10 @@ class Adb:
                 raise AdbErro("não achei a tela de toque do emulador")
             larg, alt = self._tamanho()
             rot = [self._rotacao()]
-            flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
-            proc = subprocess.Popen([self.caminho, "-s", serial, "shell", "getevent", "-l"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                    encoding="utf-8", errors="replace", creationflags=flags)
         except (AdbErro, KeyError, ValueError, OSError) as e:
             if not parar.is_set():
                 self.ui.put(("grav_erro", f"Não consegui gravar: {e}"))
             return
-        parar.proc = proc
-        if parar.is_set():
-            proc.kill()
 
         def vigiar_rotacao():  # o jogo pode virar a tela no meio da gravação
             while not parar.wait(0.4):
@@ -1597,47 +1594,79 @@ class Adb:
                     pass
         threading.Thread(target=vigiar_rotacao, daemon=True).start()
 
-        # Começa da última posição conhecida: se o toque cair no mesmo ponto do anterior,
-        # o Android não manda a posição de novo, só o "encostou".
-        ultimas = self._ultimas_posicoes()
-        pos = {d: dict(ultimas.get(d, {"X": None, "Y": None})) for d in telas}
-        encostou, avisou = set(), False
-        try:
-            for linha in proc.stdout:
-                if not avisou:  # o getevent respondeu: já está escutando a tela
-                    avisou = True
-                    time.sleep(0.2)
-                    self.ui.put(("grav_pronto",))
-                partes = linha.replace(":", " ").split()
-                if len(partes) < 4:
-                    continue
-                dev, tipo, codigo, valor = partes[0], partes[1], partes[2], partes[3]
-                if tipo == "EV_KEY" and valor == "DOWN" and codigo in TECLAS_GRAVAVEIS:
-                    self.ui.put(("grav_tecla", TECLAS_GRAVAVEIS[codigo], time.monotonic()))
-                    continue
-                if dev not in telas:
-                    continue
-                if codigo in ("ABS_MT_POSITION_X", "ABS_MT_POSITION_Y"):
-                    pos[dev][codigo[-1]] = int(valor, 16)
-                elif codigo == "ABS_MT_TRACKING_ID" and valor != "ffffffff":
-                    encostou.add(dev)
-                elif codigo == "SYN_REPORT" and dev in encostou:
-                    encostou.discard(dev)
-                    if None in pos[dev].values():
-                        self.ui.put(("status", "Não peguei a posição desse toque. Toque de novo.", True))
-                        continue
-                    # Posição na orientação natural da tela (em pé)...
-                    nx = round(pos[dev]["X"] * (larg - 1) / max(1, telas[dev]["X"]))
-                    ny = round(pos[dev]["Y"] * (alt - 1) / max(1, telas[dev]["Y"]))
-                    # ...girada para a orientação atual, que é a que o "input tap" usa.
-                    x, y = {0: (nx, ny), 1: (ny, larg - 1 - nx), 2: (larg - 1 - nx, alt - 1 - ny),
-                            3: (alt - 1 - ny, nx)}[rot[0]]
-                    self.ui.put(("grav_toque", x, y, time.monotonic()))
-        finally:
-            proc.kill()
-        if not parar.is_set():
-            parar.set()
-            self.ui.put(("grav_erro", "A conexão com o emulador caiu durante a gravação."))
+        flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
+        avisou, quedas = False, 0
+        while not parar.is_set():
+            try:
+                if quedas:
+                    serial = self._serial(novo=True)
+                proc = subprocess.Popen([self.caminho, "-s", serial, "shell", "getevent", "-l"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                        encoding="utf-8", errors="replace", creationflags=flags)
+            except (AdbErro, OSError):
+                proc = None
+            if proc is not None:
+                parar.proc = proc
+                if parar.is_set():
+                    proc.kill()
+                    return
+                # Começa da última posição conhecida: se o toque cair no mesmo ponto do anterior,
+                # o Android não manda a posição de novo, só o "encostou".
+                try:
+                    ultimas = self._ultimas_posicoes()
+                except Exception:
+                    ultimas = {}
+                pos = {d: dict(ultimas.get(d, {"X": None, "Y": None})) for d in telas}
+                encostou = set()
+                try:
+                    for linha in proc.stdout:
+                        if not avisou:  # o getevent respondeu: já está escutando a tela
+                            avisou = True
+                            time.sleep(0.2)
+                            self.ui.put(("grav_pronto",))
+                        elif quedas:
+                            quedas = 0
+                            self.ui.put(("status", "Gravação reconectada: pode continuar.", False))
+                        partes = linha.replace(":", " ").split()
+                        if len(partes) < 4:
+                            continue
+                        dev, tipo, codigo, valor = partes[0], partes[1], partes[2], partes[3]
+                        if tipo == "EV_KEY" and valor == "DOWN" and codigo in TECLAS_GRAVAVEIS:
+                            self.ui.put(("grav_tecla", TECLAS_GRAVAVEIS[codigo], time.monotonic()))
+                            continue
+                        if dev not in telas:
+                            continue
+                        if codigo in ("ABS_MT_POSITION_X", "ABS_MT_POSITION_Y"):
+                            pos[dev][codigo[-1]] = int(valor, 16)
+                        elif codigo == "ABS_MT_TRACKING_ID" and valor != "ffffffff":
+                            encostou.add(dev)
+                        elif codigo == "SYN_REPORT" and dev in encostou:
+                            encostou.discard(dev)
+                            if None in pos[dev].values():
+                                self.ui.put(("status", "Não peguei a posição desse toque. Toque de novo.", True))
+                                continue
+                            # Posição na orientação natural da tela (em pé)...
+                            nx = round(pos[dev]["X"] * (larg - 1) / max(1, telas[dev]["X"]))
+                            ny = round(pos[dev]["Y"] * (alt - 1) / max(1, telas[dev]["Y"]))
+                            # ...girada para a orientação atual, que é a que o "input tap" usa.
+                            x, y = {0: (nx, ny), 1: (ny, larg - 1 - nx), 2: (larg - 1 - nx, alt - 1 - ny),
+                                    3: (alt - 1 - ny, nx)}[rot[0]]
+                            self.ui.put(("grav_toque", x, y, time.monotonic()))
+                finally:
+                    proc.kill()
+            if parar.is_set():
+                return
+            quedas += 1
+            if quedas > 20:  # ~1 minuto sem conseguir ligar de novo
+                parar.set()
+                self.ui.put(("grav_erro", "A conexão com o emulador caiu e não voltou. Salve o que já "
+                                          "foi gravado (dê um nome) e continue numa gravação nova."))
+                return
+            if quedas == 1:
+                registrar("gravação: a ligação com o emulador caiu; reconectando")
+                self.ui.put(("status", "A ligação com o emulador caiu: reconectando a gravação… "
+                                       "espere um instante antes de tocar.", True))
+            parar.wait(3)
 
     # --- ações (rodam na thread do adb)
 
@@ -5847,6 +5876,11 @@ class PainelGravacoes:
         elif tipo == "grav_tecla":
             self.gravou({"tecla": msg[1]}, msg[2])
         elif tipo == "grav_erro":
+            g = self.gravacao
+            if g and any("x" in x or "tecla" in x or "acao" in x for x in g.passos):
+                self.status(msg[1], "erro")
+                self.concluir()  # não perde o que já foi gravado: pede o nome para salvar
+                return
             self.parar_gravacao()
             self.construir()
             self.status(msg[1], "erro")

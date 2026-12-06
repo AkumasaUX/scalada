@@ -102,6 +102,10 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - O texto vai do mesmo jeito que as mensagens: faz antes a gravação em uso, depois cola (ou digita).
   - Em **⋯**: atualizar agora, trocar servidor ou token, desconectar (apaga o token deste PC).
   - O token fica salvo em `textos.json`, ao lado do painel. Não compartilhe esse arquivo.
+- **adb certo e gravação que não cai:** o painel usa o adb do Android SDK (o mesmo do emulador) antes do
+  que estiver no PATH: dois adb de versões diferentes (ex.: o do scrcpy) derrubam o servidor um do outro e
+  cortavam a gravação. Se a ligação com o emulador cair durante a gravação, ela reconecta sozinha e
+  continua; se não voltar em ~1 minuto, pede o nome para salvar o que já foi gravado.
 - **Emulador travado:** a cada minuto o painel confere se o Android do emulador responde. Se não responder
   2 vezes seguidas, reinicia o adb; na 3ª, fecha o emulador e liga de novo sozinho (cold boot) e avisa. Não
   mexe enquanto o emulador está ligando ou reiniciando de propósito. Antes de ligar, apaga as travas
