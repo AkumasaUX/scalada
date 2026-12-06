@@ -2049,14 +2049,60 @@ class Adb:
             return min(quadradinhos, key=lambda n: (n["y"], n["x"]))
         return None
 
+    email_login = ""      # e-mail da conta que está entrando (para achar o código sozinho)
+    emails_vistos = None  # mensagens que já estavam na caixa antes; None = essa caixa não está no painel
+
+    def _mensagens_do_email(self, email):
+        """[(data, assunto)] da caixa desse e-mail na Caixa de Recebimento, ou None se ela não estiver lá."""
+        api, token = self.cfg.get("email_api"), self.cfg.get("email_token")
+        if not (api and token and email):
+            return None
+        try:
+            dados = pedir_api(api, token, "/status")
+        except ApiErro:
+            return None
+        for c in dados.get("contas") or []:
+            if str(c.get("email", "")).strip().lower() == email.strip().lower():
+                return [(m.get("data") or "", m.get("assunto") or "") for m in c.get("mensagens") or []]
+        return None
+
+    def preparar_codigo_auto(self, email):
+        """Guarda o que já está na caixa do e-mail: o código que chegar depois disso é o do login."""
+        self.email_login = email
+        msgs = self._mensagens_do_email(email)
+        self.emails_vistos = set(msgs) if msgs is not None else None
+
+    def _codigo_novo_no_email(self):
+        for data, assunto in self._mensagens_do_email(self.email_login) or []:
+            if (data, assunto) in self.emails_vistos:
+                continue
+            codigo = achar_codigo(assunto)
+            if codigo:
+                self.emails_vistos.add((data, assunto))
+                return codigo
+        return ""
+
     def _pedir_codigo(self, campo, onde):
-        """Pede o código na caixinha do painel e digita no campo. Devolve True se pôs um código."""
+        """Pega o código do e-mail sozinho (Caixa de Recebimento) ou pela caixinha do painel e digita no
+        campo. Devolve True se pôs um código."""
         while not self.codigos.empty():  # descarta resposta velha
             self.codigos.get_nowait()
-        self.ui.put(("pedir_codigo", onde))
-        try:
-            codigo = self.codigos.get(timeout=300)
-        except queue.Empty:
+        auto = self.emails_vistos is not None
+        self.ui.put(("pedir_codigo", onde, auto))
+        codigo, fim, proxima = None, time.monotonic() + 300, 0.0
+        while codigo is None and time.monotonic() < fim:
+            try:
+                codigo = self.codigos.get(timeout=2)
+                break
+            except queue.Empty:
+                pass
+            if auto and time.monotonic() >= proxima:
+                proxima = time.monotonic() + 5
+                achado = self._codigo_novo_no_email()
+                if achado:
+                    codigo = achado
+                    self.ui.put(("codigo_auto", achado))
+        if codigo is None:
             return False
         codigo = re.sub(r"\s", "", codigo or "")
         if not codigo:
@@ -2160,6 +2206,7 @@ class Adb:
         depois no app. O código do e-mail vai pela caixinha do painel. Manda ("login", ok, detalhe)."""
         try:
             self.ui.put(("login_aviso", "Entrando pelo site no Chrome do emulador…"))
+            self.preparar_codigo_auto(email)
             self.shell("am", "force-stop", self.TIKTOK)
             ok, detalhe = self._entrar_pelo_site(email, senha)
             if not ok:
@@ -2174,6 +2221,8 @@ class Adb:
         Email / Username → e-mail → Continue → senha → Log in. Só pelo app: se a verificação de segurança
         ficar em branco (emulador), para e avisa, sem ir para o Chrome. Manda ("login", ok, detalhe)."""
         try:
+            if not pelo_site:  # pelo site já preparou (e o código do site já foi usado)
+                self.preparar_codigo_auto(email)
             if self.TIKTOK not in self._foco():
                 self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
                 time.sleep(6)
@@ -2458,6 +2507,8 @@ class Adb:
         """Vai sozinho pelas telas da ligação Promover → Gerenciador de Anúncios e preenche os formulários
         com os dados do CNPJ. Para antes de Continue/Confirm. Manda ("gerenciador", estado, detalhe)."""
         dados = self._dados_empresa(lista_dados)
+        if self.email_login:
+            self.preparar_codigo_auto(self.email_login)
         razao = dados.get("Razão social", "")
         sem_acento = self._sem_acento(razao).lower()
         acento_perdido = razao != self._sem_acento(razao) and not getattr(self, "adbkb_ativo", False)
@@ -2497,6 +2548,14 @@ class Adb:
                 if web and re.search(r"\| (eur|usd)( |$)", todos) and "| brl" not in todos:
                     return self.ui.put(("gerenciador", "euro", ""))
 
+                campo = None if usou_ocr else self._campo_codigo(nos)
+                if campo and "tax status" not in todos and "business name" not in todos:  # pediu código do e-mail
+                    if tocados.count("codigo") >= 3 or not self._pedir_codigo(campo, "gerenciador"):
+                        return self.ui.put(("gerenciador", "erro", "o TikTok pediu o código do e-mail e ele "
+                                            "não chegou. Clique de novo para tentar outra vez"))
+                    tocados.append("codigo")
+                    time.sleep(4)
+                    continue
                 if "tax status" in todos or "postal code" in todos:  # 2º formulário: imposto
                     feitos, _ = self._preencher_formulario(dados)
                     estado = self._escolher_estado(dados.get("UF", ""))
@@ -4002,7 +4061,9 @@ class Painel:
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
                 elif msg[0] == "pedir_codigo":
-                    self.pedir_codigo(msg[1])
+                    self.pedir_codigo(msg[1], msg[2] if len(msg) > 2 else False)
+                elif msg[0] == "codigo_auto":
+                    self.codigo_automatico(msg[1])
                 elif msg[0] == "login_aviso":
                     self.status(msg[1])
                     if self.pg:
@@ -4448,10 +4509,28 @@ class Painel:
         except OSError as e:
             self.status(f"Não consegui abrir: {e}", "erro")
 
-    def pedir_codigo(self, onde):
-        """Caixinha para colar o código do e-mail durante o login (Adb.entrar_site_e_app)."""
-        aviso = ("O " + ("site" if onde == "site" else "app") + " do TikTok pediu o código do e-mail. "
-                 "Cole o código na caixinha.")
+    def codigo_automatico(self, codigo):
+        """O painel achou o código na Caixa de Recebimento e já digitou: fecha a caixinha."""
+        jan = getattr(self, "jan_codigo", None)
+        if jan is not None:
+            jan.respondeu.append(1)
+            try:
+                jan.destroy()
+            except tk.TclError:
+                pass
+            self.jan_codigo = None
+        aviso = f"Código {codigo} pego no e-mail e colocado sozinho."
+        self.status(aviso, "ok")
+        if self.pg:
+            self.pg.status(aviso, "ok")
+
+    def pedir_codigo(self, onde, auto=False):
+        """Caixinha para colar o código do e-mail durante o login (Adb.entrar_site_e_app).
+        auto: o e-mail está na Caixa de Recebimento e o painel procura o código sozinho."""
+        lugar = {"site": "site", "gerenciador": "Gerenciador"}.get(onde, "app")
+        aviso = (f"O {lugar} do TikTok pediu o código do e-mail. "
+                 + ("Procurando o código na Caixa de Recebimento: ele entra sozinho." if auto
+                    else "Cole o código na caixinha."))
         self.status(aviso)
         if self.pg:
             self.pg.status(aviso)
@@ -4461,6 +4540,10 @@ class Painel:
         jan.configure(bg=self.t["bg"], padx=16, pady=14)
         tk.Label(jan, text="Código que chegou no e-mail:", font=self.fonte(0, "bold"), bg=self.t["bg"],
                  fg=self.t["text"]).pack(anchor="w")
+        if auto:
+            tk.Label(jan, text="Procurando sozinho no e-mail… não precisa fazer nada.\n"
+                               "Se demorar, cole aqui.", font=self.fonte(-4), bg=self.t["bg"],
+                     fg=self.t["muted"], justify="left").pack(anchor="w")
         var = tk.StringVar()
         try:  # já vem com o que estiver copiado, se parecer um código
             copiado = self.root.clipboard_get().strip()
@@ -4471,6 +4554,8 @@ class Painel:
         campo = tk.Entry(jan, textvariable=var, font=self.fonte(6, "bold"), width=10, justify="center")
         campo.pack(fill="x", pady=(8, 10))
         respondeu = []
+        jan.respondeu = respondeu
+        self.jan_codigo = jan
 
         def enviar(codigo):
             if respondeu:

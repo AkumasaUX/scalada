@@ -169,6 +169,10 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     e-mail, abre uma **caixinha no painel** (já vem com o que estiver copiado; Enter envia). Depois abre o
     app e entra sozinho (se o app pedir código, a caixinha aparece de novo). Quebra-cabeça, se houver, é
     feito no Chrome. Um login por vez (o painel recusa outro enquanto um está rodando).
+    **Código automático:** se o e-mail da conta estiver na Caixa de Recebimento (aba E-mails, ex.:
+    @scalefleet.com.br), o painel procura o código sozinho a cada 5 s, digita e fecha a caixinha. Só conta
+    e-mail que chegou depois de começar o login. Outros e-mails (Hotmail, Gmail) usam a caixinha. O mesmo
+    vale se o Gerenciador pedir código.
     Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
     no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
   - **📋 Guardar várias de uma vez:** cola uma lista (ou abre um bloco de notas .txt) com uma conta por
