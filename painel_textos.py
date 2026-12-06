@@ -1691,11 +1691,39 @@ class Adb:
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
 
+    def tem_play_store(self):
+        """A Play Store do emulador tem uma conta Google (então dá para instalar a versão mais nova por ela)."""
+        return "type=com.google" in self.shell("dumpsys", "account", timeout=20)
+
+    def _instalar_pela_play(self, pacote, espera_s=900):
+        """Abre a página do app na Play Store, toca em Instalar e espera. Devolve "" se instalou, ou o motivo."""
+        self.shell("am", "start", "-a", "android.intent.action.VIEW", "-d", f"market://details?id={pacote}")
+        tocou = False
+        inicio = time.monotonic()
+        while time.monotonic() - inicio < espera_s:
+            time.sleep(4)
+            if self.instalado(pacote):
+                return ""
+            nos = self.ler_tela()
+            if self._achar(nos, "free up space to install", "liberar espaço para instalar"):
+                self.tecla(4)
+                return "falta espaço no emulador"
+            if not tocou:
+                botao = self._achar(nos, "install", "instalar")
+                if botao:
+                    self._tocar(botao)
+                    tocou = True
+                elif time.monotonic() - inicio > 60:
+                    return "não achei o botão Instalar na Play Store"
+        return "a Play Store demorou demais"
+
     def resetar_apps(self, pacotes, reinstalar):
-        """Limpa dados e cache; com reinstalar, também desinstala e instala de novo pelo instalador."""
+        """Limpa dados e cache; com reinstalar, também desinstala e instala de novo: pela Play Store (versão
+        mais nova) se ela tiver conta, senão pelo instalador da pasta apps."""
         feitos = []
         try:
-            if reinstalar:  # confere os instaladores antes de apagar qualquer coisa
+            play = reinstalar and self.tem_play_store()
+            if reinstalar and not play:  # confere os instaladores antes de apagar qualquer coisa
                 faltando = [nome_app(p) for p in pacotes if not achar_instalador(p)]
                 if faltando:
                     raise AdbErro("Não achei o instalador de " + " e ".join(faltando) + ". Ponha o .apk/.xapk na "
@@ -1713,9 +1741,26 @@ class Adb:
                     if tem:
                         self.avisar(f"Desinstalando {nome}…")
                         self._rodar(["-s", self._serial(), "uninstall", pacote], timeout=120)
+                    motivo = "sem conta na Play Store"
+                    if play:
+                        self.avisar(f"Instalando {nome} pela Play Store (versão mais nova)… pode levar uns minutos.")
+                        motivo = self._instalar_pela_play(pacote)
+                        if not motivo:
+                            feitos.append(nome)
+                            continue
                     arquivo = achar_instalador(pacote)
+                    if not arquivo:
+                        raise AdbErro(f"Não consegui instalar o {nome} pela Play Store ({motivo}) e não há "
+                                      "instalador na pasta apps. Abra a Play Store do emulador e instale.")
                     self.avisar(f"Instalando {nome} ({os.path.basename(arquivo)})… pode levar uns minutos.")
-                    self.instalar_arquivo(arquivo)
+                    try:
+                        self.instalar_arquivo(arquivo)
+                    except AdbErro as e:
+                        if "INSUFFICIENT_STORAGE" in str(e):
+                            raise AdbErro(f"Falta espaço no emulador para instalar o {nome}. Reinicie o emulador "
+                                          "(isso apaga arquivos temporários de instalações que falharam) e instale "
+                                          "pela Play Store do emulador.")
+                        raise
                     if not self.instalado(pacote):
                         raise AdbErro(f"Instalei {os.path.basename(arquivo)}, mas o {nome} não apareceu no emulador. "
                                       "Esse arquivo é mesmo dele?")
