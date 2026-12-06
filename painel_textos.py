@@ -1330,6 +1330,7 @@ class Adb:
         self.adbkb_ativo = False
         self.parar = threading.Event()  # interrompe o replay dos passos
         self.fila_cmd = queue.Queue()
+        self.codigos = queue.Queue()  # código do e-mail que a pessoa põe na caixinha do painel (login)
         threading.Thread(target=self._loop, daemon=True).start()
 
     def avisar(self, msg, erro=False):
@@ -1872,36 +1873,60 @@ class Adb:
     def _foco(self):
         return (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
 
-    def _verificacao_branca(self, espera_s=16):
-        """Depois do Log in: o TikTok abriu a verificação de "login suspeito" e ela ficou em branco?
-        (No emulador essa página do app não carrega.) Olha por até `espera_s` segundos."""
-        brancas = 0
-        fim = time.monotonic() + espera_s
-        while time.monotonic() < fim:
-            time.sleep(2.5)
-            foco = self._foco()
-            if "MainActivity" in foco:
-                return False  # entrou: já está no feed
-            if "SparkActivity" not in foco:
-                brancas = 0
-                continue
-            com_texto = [n for n in self.ler_tela() if n.get("package") == self.TIKTOK
-                         and (n.get("text") or n.get("content-desc"))]
-            brancas = 0 if com_texto else brancas + 1
-            if brancas >= 2:
-                return True
-        return False
-
     CHROME = "com.android.chrome"
     SITE_LOGIN = "https://www.tiktok.com/login/phone-or-email/email"
+    SITE_SAIR = "https://www.tiktok.com/passport/web/logout/"
+    BOTOES_CODIGO = ("next", "continue", "verify", "submit", "confirm", "log in", "avançar", "avancar",
+                     "continuar", "verificar", "enviar", "confirmar", "entrar")
+
+    def _campo_codigo(self, nos):
+        """O campo do código do e-mail na tela (um campo só, ou o 1º de vários quadradinhos), ou None."""
+        campos = [n for n in nos if "EditText" in n.get("class", "") and n.get("password") != "true"
+                  and not n.get("resource-id", "").endswith("url_bar")]
+        for c in campos:
+            nome = " ".join(c.get(k, "") for k in ("hint", "text", "resource-id", "content-desc"))
+            rotulos = [n.get("text", "") for n in nos if n.get("text") and 0 <= c["y1"] - (n["y1"] + n["h"]) <= 160]
+            if re.search(r"code|c[óo]digo|digit|verif|otp", (nome + " " + " ".join(rotulos)).lower()) \
+                    and not re.search(r"e-?mail|username|usu[áa]rio|phone|telefone", nome.lower()):
+                return c
+        quadradinhos = [n for n in campos if n["w"] < 160]
+        if len(quadradinhos) >= 4:
+            return min(quadradinhos, key=lambda n: (n["y"], n["x"]))
+        return None
+
+    def _pedir_codigo(self, campo, onde):
+        """Pede o código na caixinha do painel e digita no campo. Devolve True se pôs um código."""
+        while not self.codigos.empty():  # descarta resposta velha
+            self.codigos.get_nowait()
+        self.ui.put(("pedir_codigo", onde))
+        try:
+            codigo = self.codigos.get(timeout=300)
+        except queue.Empty:
+            return False
+        codigo = re.sub(r"\s", "", codigo or "")
+        if not codigo:
+            return False
+        self._tocar(campo)
+        time.sleep(0.5)
+        self.shell("input", "text", self._texto_shell(codigo))
+        time.sleep(1.5)
+        pacote = campo.get("package")
+        botoes = [n for n in self.ler_tela() if n.get("package") == pacote and n.get("enabled") != "false"
+                  and self._rotulo(n) in self.BOTOES_CODIGO and n["y"] > campo["y"]]
+        if botoes:  # muitas telas já entram sozinhas ao completar o código
+            self._tocar(min(botoes, key=lambda n: n["y"]))
+        return True
 
     def _entrar_pelo_site(self, email, senha, espera_s=300):
         """Entra na conta pelo site do TikTok no Chrome do emulador (lá a verificação de segurança abre).
-        Põe e-mail e senha, toca em Log in e espera a pessoa pôr o código / fazer o quebra-cabeça.
-        Devolve (ok, detalhe)."""
-        self.shell("am", "start", "-n", f"{self.CHROME}/com.google.android.apps.chrome.Main",
-                   "-a", "android.intent.action.VIEW", "-d", self.SITE_LOGIN)
+        Sai da conta que estiver no site, põe e-mail e senha, toca em Log in, pede o código na caixinha do
+        painel e espera a pessoa (quebra-cabeça, se houver). Devolve (ok, detalhe)."""
+        chrome = f"{self.CHROME}/com.google.android.apps.chrome.Main"
+        self.shell("am", "start", "-n", chrome, "-a", "android.intent.action.VIEW", "-d", self.SITE_SAIR)
+        time.sleep(4)  # sai da conta anterior do site, para não confundir as contas
+        self.shell("am", "start", "-n", chrome, "-a", "android.intent.action.VIEW", "-d", self.SITE_LOGIN)
         digitado = avisou = False
+        pedidos, ultimo_pedido = 0, 0.0
         inicio = time.monotonic()
         while time.monotonic() - inicio < espera_s:
             time.sleep(2)
@@ -1914,13 +1939,20 @@ class Adb:
                 self._tocar(pular)
                 continue
             url = next((n.get("text") or "" for n in nos if n.get("resource-id", "").endswith("url_bar")), "")
-            if "tiktok.com" in url and "login" not in url:
-                return True, "" if digitado else "o site já estava entrado"
+            if digitado and "tiktok.com" in url and "login" not in url and "logout" not in url:
+                return True, ""
             if digitado:
-                if not avisou and time.monotonic() - inicio > 25:
+                campo = self._campo_codigo(nos)
+                if campo and pedidos < 3 and time.monotonic() - ultimo_pedido > 12:
+                    pedidos += 1
+                    ultimo_pedido = time.monotonic()
+                    if not self._pedir_codigo(campo, "site"):
+                        return False, "não veio o código. Clique de novo quando ele chegar"
+                    continue
+                if not avisou and time.monotonic() - inicio > 30:
                     avisou = True
-                    self.ui.put(("login_aviso", "Se o site pedir código ou quebra-cabeça, faça no Chrome do "
-                                                "emulador. O painel espera e depois volta ao app sozinho."))
+                    self.ui.put(("login_aviso", "Se o site mostrar um quebra-cabeça, faça no Chrome do emulador. "
+                                                "O painel espera e depois entra no app sozinho."))
                 continue
             campos = [n for n in nos if "EditText" in n.get("class", "")
                       and not n.get("resource-id", "").endswith("url_bar")]
@@ -1938,6 +1970,45 @@ class Adb:
                 self._tocar(max(botoes, key=lambda n: n["y"]))  # o botão (o título "Log in" fica em cima)
             digitado = True
         return False, "o login pelo site não terminou a tempo. Termine no Chrome e clique de novo"
+
+    def _resultado_login_app(self, espera_s=40):
+        """Depois do Log in no app: "ok" (entrou), "branca" (verificação de segurança em branco) ou
+        "sem_codigo" (pediu código e não veio). Pede o código na caixinha se o app pedir."""
+        brancas, pedidos = 0, 0
+        fim = time.monotonic() + espera_s
+        while time.monotonic() < fim:
+            time.sleep(2.5)
+            foco = self._foco()
+            if "MainActivity" in foco:
+                return "ok"
+            nos = [n for n in self.ler_tela() if n.get("package") == self.TIKTOK]
+            if "SparkActivity" in foco and not any(n.get("text") or n.get("content-desc") for n in nos):
+                brancas += 1
+                if brancas >= 2:
+                    return "branca"
+                continue
+            brancas = 0
+            campo = self._campo_codigo(nos)
+            if campo and pedidos < 2:
+                pedidos += 1
+                if not self._pedir_codigo(campo, "app"):
+                    return "sem_codigo"
+                fim = time.monotonic() + espera_s
+        return "ok"
+
+    def entrar_site_e_app(self, email, senha):
+        """Conta que já existe: entra primeiro pelo site no Chrome (onde a verificação de segurança abre) e
+        depois no app. O código do e-mail vai pela caixinha do painel. Manda ("login", ok, detalhe)."""
+        try:
+            self.ui.put(("login_aviso", "Entrando pelo site no Chrome do emulador…"))
+            self.shell("am", "force-stop", self.TIKTOK)
+            ok, detalhe = self._entrar_pelo_site(email, senha)
+            if not ok:
+                return self.ui.put(("login", False, detalhe))
+            self.ui.put(("login_aviso", "Entrou pelo site. Abrindo o app do TikTok…"))
+            self.entrar_conta(email, senha, pelo_site=True)
+        except AdbErro as e:
+            self.ui.put(("login", False, str(e)))
 
     def entrar_conta(self, email, senha, pelo_site=False):
         """Abre o TikTok e entra na conta: Add another account → Use phone / email / username →
@@ -1962,7 +2033,10 @@ class Adb:
                 if senha_campo:
                     self._digitar_no_campo(senha_campo, senha)
                     botao = self._tocar_botao_login()
-                    if not self._verificacao_branca():
+                    resultado = self._resultado_login_app()
+                    if resultado == "sem_codigo":
+                        return self.ui.put(("login", False, "o app pediu o código e ele não veio"))
+                    if resultado == "ok":
                         return self.ui.put(("login", True, botao))
                     self.shell("am", "force-stop", self.TIKTOK)  # a tela branca não deixa voltar
                     if pelo_site:
@@ -3698,6 +3772,8 @@ class Painel:
                     self.receber_gerenciador(msg[1], msg[2])
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
+                elif msg[0] == "pedir_codigo":
+                    self.pedir_codigo(msg[1])
                 elif msg[0] == "login_aviso":
                     self.status(msg[1])
                     if self.pg:
@@ -4145,6 +4221,51 @@ class Painel:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", caminho])
         except OSError as e:
             self.status(f"Não consegui abrir: {e}", "erro")
+
+    def pedir_codigo(self, onde):
+        """Caixinha para colar o código do e-mail durante o login (Adb.entrar_site_e_app)."""
+        aviso = ("O " + ("site" if onde == "site" else "app") + " do TikTok pediu o código do e-mail. "
+                 "Cole o código na caixinha.")
+        self.status(aviso)
+        if self.pg:
+            self.pg.status(aviso)
+        jan = tk.Toplevel(self.root)
+        jan.title("Código do TikTok")
+        jan.attributes("-topmost", True)
+        jan.configure(bg=self.t["bg"], padx=16, pady=14)
+        tk.Label(jan, text="Código que chegou no e-mail:", font=self.fonte(0, "bold"), bg=self.t["bg"],
+                 fg=self.t["text"]).pack(anchor="w")
+        var = tk.StringVar()
+        try:  # já vem com o que estiver copiado, se parecer um código
+            copiado = self.root.clipboard_get().strip()
+            if re.fullmatch(r"[A-Za-z0-9]{4,8}", copiado):
+                var.set(copiado)
+        except tk.TclError:
+            pass
+        campo = tk.Entry(jan, textvariable=var, font=self.fonte(6, "bold"), width=10, justify="center")
+        campo.pack(fill="x", pady=(8, 10))
+        respondeu = []
+
+        def enviar(codigo):
+            if respondeu:
+                return
+            respondeu.append(1)
+            self.adb.codigos.put(codigo)
+            jan.destroy()
+        linha = tk.Frame(jan, bg=self.t["bg"])
+        linha.pack(fill="x")
+        def colar():
+            try:
+                var.set(self.root.clipboard_get().strip())
+                campo.icursor("end")
+            except tk.TclError:
+                pass  # nada copiado
+        self.botao(linha, "Colar", colar, "neutro", pady=6).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self.botao(linha, "Enviar", lambda: enviar(var.get()), "primario", pady=6).pack(
+            side="left", expand=True, fill="x")
+        jan.protocol("WM_DELETE_WINDOW", lambda: enviar(""))
+        campo.bind("<Return>", lambda e: enviar(var.get()))
+        campo.focus_force()
 
     def receber_gerenciador(self, estado, detalhe):
         """Resultado de Adb.conectar_gerenciador (aba Empresa → Conectar ao Gerenciador)."""
@@ -6025,6 +6146,7 @@ class PainelGravacoes:
         c = self.cfg["contas"][i]
         m = self.p.novo_menu()
         m.add_command(label="Entrar no TikTok com esta conta", command=lambda: self.entrar_conta(c))
+        m.add_command(label="Entrar só pelo app (sem passar pelo site)", command=lambda: self.entrar_so_app(c))
         m.add_separator()
         m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
         m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
@@ -6040,8 +6162,16 @@ class PainelGravacoes:
         if not (c.get("email") and c.get("senha")):
             self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
             return
+        self.p.adb.agendar(self.p.adb.entrar_site_e_app, c["email"], c["senha"])
+        self.status(f"Entrando com {c['email']}: primeiro pelo site, depois no app… não mexa no emulador. "
+                    "Quando o código chegar, o painel abre uma caixinha para colar.")
+
+    def entrar_so_app(self, c):
+        if not (c.get("email") and c.get("senha")):
+            self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
+            return
         self.p.adb.agendar(self.p.adb.entrar_conta, c["email"], c["senha"])
-        self.status(f"Entrando no TikTok com {c['email']}… não mexa no emulador.")
+        self.status(f"Entrando no app do TikTok com {c['email']}… não mexa no emulador.")
 
     def cartao_login(self, pai, i, c):
         p, t = self.p, self.p.t
