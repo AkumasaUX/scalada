@@ -1717,6 +1717,31 @@ class Adb:
                     return "não achei o botão Instalar na Play Store"
         return "a Play Store demorou demais"
 
+    def espaco_livre_mb(self):
+        m = re.search(r"Data-Free: (\d+)K", self.shell("dumpsys", "diskstats", timeout=30))
+        return int(m.group(1)) // 1024 if m else 0
+
+    def reiniciar_android(self, motivo):
+        """Reinicia o Android do emulador (apaga os restos de instalações que falharam) e espera ligar."""
+        self.avisar(f"{motivo}: reiniciando o Android do emulador para limpar… (uns 2 minutos)")
+        serial = self._serial()
+        self._rodar(["-s", serial, "reboot"], timeout=60)
+        time.sleep(20)
+        inicio = time.monotonic()
+        while time.monotonic() - inicio < 300:
+            time.sleep(5)
+            try:
+                if self.shell("getprop", "sys.boot_completed", timeout=10).strip() == "1":
+                    time.sleep(15)  # a Play Store e os serviços terminam de subir
+                    return
+            except AdbErro:
+                pass  # ainda reiniciando
+        raise AdbErro("O emulador demorou demais para voltar depois de reiniciar.")
+
+    def _garantir_espaco(self, minimo_mb=1500):
+        if self.espaco_livre_mb() < minimo_mb:
+            self.reiniciar_android("Pouco espaço no emulador")
+
     def resetar_apps(self, pacotes, reinstalar):
         """Limpa dados e cache; com reinstalar, também desinstala e instala de novo: pela Play Store (versão
         mais nova) se ela tiver conta, senão pelo instalador da pasta apps."""
@@ -1731,7 +1756,7 @@ class Adb:
             for pacote in pacotes:
                 nome = nome_app(pacote)
                 tem = self.instalado(pacote)
-                if tem:
+                if tem and not reinstalar:
                     self.avisar(f"Limpando dados e cache do {nome}…")
                     self.limpar_dados(pacote)
                 elif not reinstalar:
@@ -1743,8 +1768,13 @@ class Adb:
                         self._rodar(["-s", self._serial(), "uninstall", pacote], timeout=120)
                     motivo = "sem conta na Play Store"
                     if play:
+                        self._garantir_espaco()
                         self.avisar(f"Instalando {nome} pela Play Store (versão mais nova)… pode levar uns minutos.")
                         motivo = self._instalar_pela_play(pacote)
+                        if motivo == "falta espaço no emulador":
+                            self.reiniciar_android("A Play Store pediu mais espaço")
+                            self.avisar(f"Instalando {nome} pela Play Store de novo…")
+                            motivo = self._instalar_pela_play(pacote)
                         if not motivo:
                             feitos.append(nome)
                             continue
@@ -1765,6 +1795,11 @@ class Adb:
                         raise AdbErro(f"Instalei {os.path.basename(arquivo)}, mas o {nome} não apareceu no emulador. "
                                       "Esse arquivo é mesmo dele?")
                 feitos.append(nome)
+            if reinstalar and feitos and self.TIKTOK in pacotes and self.instalado(self.TIKTOK):
+                self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
+                time.sleep(8)  # abre o TikTok já pronto para entrar na conta
+                if self._achar(self.ler_tela(), "use your account for tiktok", "usar sua conta para o tiktok"):
+                    self.tecla(4)  # a conta Google do emulador não é a conta do TikTok
         finally:
             self.ui.put(("apps_resetados", feitos, reinstalar))
 
@@ -4202,14 +4237,10 @@ class Painel:
                           command=lambda p=p: self.resetar((p,), False))
         m.add_command(label="Limpar dados e cache: os dois", command=lambda: self.resetar(APPS_RESET, False))
         m.add_separator()
-        for p in APPS_RESET:
-            arq = achar_instalador(p)
-            m.add_command(label=f"Desinstalar e reinstalar: {nome_app(p)}"
-                                + ("" if arq else "  (sem instalador)"),
-                          command=lambda p=p: self.resetar((p,), True), state="normal" if arq else "disabled")
-        tem_todos = all(achar_instalador(p) for p in APPS_RESET)
-        m.add_command(label="Desinstalar e reinstalar: os dois" + ("" if tem_todos else "  (falta instalador)"),
-                      command=lambda: self.resetar(APPS_RESET, True), state="normal" if tem_todos else "disabled")
+        for p in APPS_RESET:  # tudo automático: pela Play Store (ou pelo instalador da pasta apps)
+            m.add_command(label=f"Desinstalar e reinstalar: {nome_app(p)}",
+                          command=lambda p=p: self.resetar((p,), True))
+        m.add_command(label="Desinstalar e reinstalar: os dois", command=lambda: self.resetar(APPS_RESET, True))
         m.add_separator()
         m.add_command(label="Abrir a pasta dos instaladores", command=self.abrir_pasta_apps)
         m.add_separator()
@@ -4413,9 +4444,9 @@ class Painel:
             return
         nomes = " e ".join(nome_app(p) for p in pacotes)
         if reinstalar:
-            pergunta = (f"Desinstalar e reinstalar {nomes}?\n\nApaga tudo do app no emulador (a conta sai). "
-                        "Instaladores:\n" + "\n".join(f"• {os.path.basename(achar_instalador(p) or '?')}"
-                                                       for p in pacotes))
+            pergunta = (f"Desinstalar e reinstalar {nomes}?\n\nApaga tudo do app no emulador (a conta sai) e "
+                        "instala a versão mais nova pela Play Store, tudo sozinho. Se faltar espaço, o emulador "
+                        "reinicia sozinho para limpar. Leva uns minutos: não mexa no emulador.")
         else:
             pergunta = f"Limpar dados e cache de {nomes}?\n\nA conta sai e o app volta como recém-instalado."
         if not messagebox.askyesno("Limpar / reinstalar", pergunta, parent=self.root):
