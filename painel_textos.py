@@ -6283,6 +6283,10 @@ class PainelGravacoes:
                          justify="left", wraplength=200)
         email.pack(fill="x", pady=(2, 0))
         self.descricoes.append(email)
+        if self.email_descartavel(c["email"]):
+            tk.Label(corpo, text="⚠ e-mail descartável: o TikTok pede uma verificação que fica em tela branca "
+                                 "no emulador. Use Gmail ou Hotmail.", font=p.fonte(-6), bg=t["surface"],
+                     fg=t["erro"], anchor="w", justify="left", wraplength=200).pack(fill="x")
         if c.get("nascimento"):
             tk.Label(corpo, text=f"nascimento {c['nascimento']}", font=p.fonte(-6), bg=t["surface"],
                      fg=t["muted"], anchor="w").pack(fill="x")
@@ -6338,6 +6342,17 @@ class PainelGravacoes:
     def dominio_de(email):
         """"gmail.com" de "fulano@gmail.com" ("sem e-mail" se não houver @)."""
         return email.rsplit("@", 1)[1].strip().lower() if "@" in email else "sem e-mail"
+
+    # Domínios de e-mail temporário: o TikTok desconfia deles e pede a verificação de
+    # "login suspeito", que não abre no emulador (fica em tela branca).
+    DESCARTAVEIS = ("maildrop", "temp-mail", "tempmail", "tmpmail", "10minutemail", "guerrillamail",
+                    "mailinator", "yopmail", "sharklasers", "dispostable", "throwawaymail", "getnada",
+                    "mohmal", "emailondeck", "trashmail", "fakemail", "mail.tm", "mailnesia", "moakt")
+
+    @classmethod
+    def email_descartavel(cls, email):
+        dominio = cls.dominio_de(email)
+        return any(d in dominio for d in cls.DESCARTAVEIS)
 
     def filtrar_dominio(self, dominio):
         self.cfg["contas_dominio"] = dominio

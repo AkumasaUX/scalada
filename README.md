@@ -169,6 +169,8 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     e-mail, abre uma **caixinha no painel** (já vem com o que estiver copiado; Enter envia). Depois abre o
     app e entra sozinho (se o app pedir código, a caixinha aparece de novo). Quebra-cabeça, se houver, é
     feito no Chrome. Um login por vez (o painel recusa outro enquanto um está rodando).
+    Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
+    no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
   - **Grupos por e-mail:** com contas de finais diferentes, aparecem botões **Todas**, **gmail.com**,
     **outlook.com**… que mostram só as contas daquele final (`contas_dominio` no `textos.json`).
 - **Aba Empresa:** **+ Imagem do CNPJ** recebe o comprovante (PNG ou JPG, salvo em PNG na pasta `empresa`).
