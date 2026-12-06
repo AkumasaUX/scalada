@@ -1239,6 +1239,37 @@ def ler_texto_imagem(caminho):
     return r.stdout
 
 
+# Igual ao OCR_PS, mas cada linha sai com a posição: "x1|y1|x2|y2|texto" (pixels da imagem).
+OCR_POS_PS = OCR_PS.replace("$res.Lines | % { $_.Text }", r'''$res.Lines | % {
+  $r = $_.Words | % { $_.BoundingRect }
+  $x1 = ($r | % { $_.X } | Measure-Object -Minimum).Minimum
+  $y1 = ($r | % { $_.Y } | Measure-Object -Minimum).Minimum
+  $x2 = ($r | % { $_.X + $_.Width } | Measure-Object -Maximum).Maximum
+  $y2 = ($r | % { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
+  "{0}|{1}|{2}|{3}|{4}" -f [int]$x1, [int]$y1, [int]$x2, [int]$y2, $_.Text }''')
+
+
+def ler_textos_com_posicao(caminho):
+    """Linhas de texto da imagem com o retângulo de cada uma: [(x1, y1, x2, y2, texto)]."""
+    if not WINDOWS:
+        raise OSError("o leitor de imagem só funciona no Windows")
+    script = os.path.join(tempfile.gettempdir(), "painel_ocr_pos.ps1")
+    with open(script, "w", encoding="utf-8-sig") as f:
+        f.write(OCR_POS_PS)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                            os.path.abspath(caminho)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise OSError("o leitor de imagem demorou demais")
+    linhas = []
+    for l in r.stdout.splitlines():
+        partes = l.strip().split("|", 4)
+        if len(partes) == 5 and all(p.lstrip("-").isdigit() for p in partes[:4]):
+            linhas.append((*map(int, partes[:4]), partes[4]))
+    return linhas
+
+
 def cnpj_valido(d):
     """14 dígitos com os dois dígitos verificadores certos."""
     if not re.fullmatch(r"\d{14}", d) or len(set(d)) == 1:
@@ -2401,6 +2432,28 @@ class Adb:
             self._rolar(nos)
         return False  # a lista fica aberta para a pessoa escolher
 
+    TELA_STUDIO = ("analises", "monetizacao", "more tools", "mais ferramentas", "obter mais inspiracao",
+                   "analytics", "monetization", "get more inspiration")
+    BOTAO_COMECAR = ("vamos comecar", "get started", "let's get started", "lets get started")
+    BOTAO_ADS = ("tenha mais vantagens com o ads manager", "get more with ads manager",
+                 "get more benefits with ads manager", "unlock more with ads manager")
+    MSG_PROMOVER_FORA = ("o TikTok diz que o Promover está indisponível nesta conta agora (\"Promote unavailable\" "
+                         "/ manutenção). Isso é do TikTok, não do painel: conta nova, sem vídeos postados, costuma "
+                         "ver isso. Poste alguns vídeos e tente de novo mais tarde")
+
+    def _ler_tela_ocr(self):
+        """Textos da tela do emulador lidos pela imagem (leitor do Windows), como nós com x/y do centro."""
+        png = os.path.join(tempfile.gettempdir(), "painel_tela_ocr.png")
+        try:
+            self.shell("screencap", "-p", "/sdcard/painel_ocr.png", timeout=15)
+            self._rodar(["-s", self._serial(), "pull", "/sdcard/painel_ocr.png", png], timeout=20)
+            linhas = ler_textos_com_posicao(png)
+        except (AdbErro, OSError):
+            return []
+        pacote = next((p for p in self.PACOTES_GERENCIADOR if p in self._foco()), "")
+        return [{"text": t, "x": (x1 + x2) // 2, "y": (y1 + y2) // 2, "x1": x1, "y1": y1, "w": x2 - x1,
+                 "h": y2 - y1, "package": pacote, "ocr": "1"} for x1, y1, x2, y2, t in linhas]
+
     def conectar_gerenciador(self, lista_dados):
         """Vai sozinho pelas telas da ligação Promover → Gerenciador de Anúncios e preenche os formulários
         com os dados do CNPJ. Para antes de Continue/Confirm. Manda ("gerenciador", estado, detalhe)."""
@@ -2409,19 +2462,35 @@ class Adb:
         sem_acento = self._sem_acento(razao).lower()
         acento_perdido = razao != self._sem_acento(razao) and not getattr(self, "adbkb_ativo", False)
         try:
-            tocados = []
-            for _ in range(20):
+            tocados, ocr = [], False
+            for _ in range(30):
                 nos = [n for n in self.ler_tela() if n.get("package") in self.PACOTES_GERENCIADOR]
+                foco = self._foco()
+                usou_ocr = ocr or (not nos and any(p in foco for p in self.PACOTES_GERENCIADOR))
+                if usou_ocr:  # botões que o app desenha sem nome (Promover do Studio, páginas do Promover)
+                    nos = nos + self._ler_tela_ocr()
+                ocr = False
                 if not nos:
-                    foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
                     if TIKTOK_STUDIO in foco:  # a tela inicial do Studio anima sem parar e não deixa ler
                         return self.ui.put(("gerenciador", "erro", "não consigo ler a tela inicial do TikTok "
                                             "Studio. Abra o Promover pelo app TikTok (Perfil → ☰ → TikTok "
                                             "Studio → Promover) e clique de novo"))
                     return self.ui.put(("gerenciador", "erro", "o TikTok não está aberto no emulador"))
                 todos = " | ".join(self._rotulo(n) for n in nos)
-                if "promover esta integrado com o gerenciador" in todos:
+                if any(t in todos for t in ("promover esta integrado com o gerenciador",
+                                            "promote is integrated with")):
                     return self.ui.put(("gerenciador", "pronto", ""))
+                if any(t in todos for t in ("promote unavailable", "promover indisponivel", "scheduled maintenance",
+                                            "manutencao programada")):
+                    return self.ui.put(("gerenciador", "erro", self.MSG_PROMOVER_FORA))
+                if any(t in todos for t in ("something went wrong", "algo deu errado")):
+                    tentar = self._achar(nos, "retry", "tentar novamente", "tentar de novo")
+                    if tentar and tocados.count("retry") < 2:
+                        tocados.append("retry")
+                        self._tocar(tentar)
+                        time.sleep(4)
+                        continue
+                    return self.ui.put(("gerenciador", "erro", self.MSG_PROMOVER_FORA))
                 web = "ads.tiktok.com" in todos or "tiktok for business" in todos
                 if not web and "€" in todos:
                     return self.ui.put(("gerenciador", "euro", ""))
@@ -2446,41 +2515,69 @@ class Adb:
                     return self.ui.put(("gerenciador", "empresa", (feitos, ddi, acento)))
 
                 passo = None
-                if "deseja acessar sua conta" in todos:
+                no_studio = (any(t in todos for t in self.TELA_STUDIO)  # ou o título "TikTok Studio" lá em cima
+                             or any(self._rotulo(n) == "tiktok studio" and n["y"] < 160 for n in nos))
+                if any(t in todos for t in ("deseja acessar sua conta", "wants to access your",
+                                            "would like to access your")):
                     passo = ("continuar", self._achar(nos, "continuar", "continue"))
-                elif self._achar(nos, "vamos comecar"):
-                    self._marcar_termo(nos, "ao clicar aqui, voce concorda")
-                    passo = ("comecar", self._achar(self.ler_tela(), "vamos comecar"))
-                elif self._achar(nos, "configurar") and "ads manager" in todos:
+                elif self._achar(nos, *self.BOTAO_COMECAR):
+                    self._marcar_termo(nos, "ao clicar aqui, voce concorda", "by clicking here, you agree")
+                    passo = ("comecar", self._achar(self.ler_tela(), *self.BOTAO_COMECAR))
+                elif self._achar(nos, "configurar", "set up") and "ads manager" in todos:
                     return self.ui.put(("gerenciador", "euro", ""))
+                elif any(t in todos for t in ("welcome to promote", "boas-vindas ao promover", "bem-vindo ao promover")):
+                    fechar = (self._achar(nos, "close", "fechar", "x")  # o "x" da janelinha de apresentação
+                              or {"x": 50, "y": 140})
+                    passo = ("fechar", fechar)
                 else:
-                    no_promover = all(self._achar(nos, t) for t in ("criar", "painel", "meu"))
-                    no_studio = any(t in todos for t in ("analises", "monetizacao", "more tools",
-                                                         "obter mais inspiracao"))
-                    for nome, rotulos in (("ads", ("tenha mais vantagens com o ads manager",)),
-                                          ("meu", ("meu",)), ("promover", ("promover",)),
-                                          ("criar", ("criar promocao",)), ("studio", ("tiktok studio",))):
-                        if (nome == "promover" and no_promover) or (nome == "studio" and no_studio):
+                    no_promover = (all(self._achar(nos, t) for t in ("criar", "painel", "meu"))
+                                   or all(self._achar(nos, t) for t in ("create", "dashboard", "mine")))
+                    pagador = "beneficiario e pagador" in todos or "beneficiary and payer" in todos
+                    for nome, rotulos in (("ads", self.BOTAO_ADS), ("meu", ("meu", "mine")),
+                                          ("promover", ("promover", "promote")), ("criar", ("criar promocao",)),
+                                          ("studio", ("tiktok studio",)), ("menu", ("profile menu", "menu do perfil")),
+                                          ("perfil", ("profile", "perfil"))):
+                        if (nome == "promover" and (no_promover or "SparkActivity" in foco)) or (
+                                nome == "studio" and no_studio):
                             continue  # é o título da tela em que já está
                         alvo = self._achar(nos, *rotulos, inicio=nome == "ads")
-                        if nome == "meu" and (not alvo or alvo.get("selected") == "true"
-                                              or "beneficiario e pagador" in todos):
+                        if nome == "meu" and (not alvo or alvo.get("selected") == "true" or pagador
+                                              or tocados.count("meu") >= 2):
                             continue  # já está na aba Meu
                         if alvo:
                             passo = (nome, alvo)
                             break
-                    if not passo and no_promover and "beneficiario e pagador" in todos:
-                        return self.ui.put(("gerenciador", "erro", "nesta conta a aba Meu do Promover não "
-                                                "mostra o botão do Ads Manager. Toque no aviso do Gerenciador "
-                                                "de Anúncios e clique aqui de novo"))
-                    if not passo and no_studio:  # o botão Promover fica mais abaixo (More Tools)
+                    if not passo and no_promover and "meu" in tocados:  # o aviso do Ads Manager com outro texto
+                        alvo = next((n for n in nos if "ads manager" in self._rotulo(n)
+                                     and n.get("enabled") != "false"), None)
+                        if alvo:
+                            passo = ("ads", alvo)
+                    if not passo and no_promover and pagador and usou_ocr:
+                        if "rolar_meu" not in tocados:  # o aviso pode estar mais abaixo
+                            tocados.append("rolar_meu")
+                            self._rolar(nos)
+                            ocr = True
+                            continue
+                        return self.ui.put(("gerenciador", "erro", "cheguei na aba Meu do Promover, mas o TikTok "
+                                                "não mostra o aviso \"Tenha mais vantagens com o Ads Manager\" "
+                                                "nesta conta. Ele costuma aparecer só em conta profissional "
+                                                "(Empresa). Se o aviso aparecer, toque nele e clique aqui de novo"))
+                if not passo or not passo[1]:
+                    if not usou_ocr:  # antes de desistir ou rolar, lê a tela pela imagem
+                        ocr = True
+                        continue
+                    if no_studio:  # o botão Promover fica mais abaixo (More Tools)
                         self._rolar(nos)
                         tocados.append("rolar")
-                        if tocados.count("rolar") > 4:
+                        if tocados.count("rolar") > 5:
                             break
                         continue
-                if not passo or not passo[1]:
-                    time.sleep(1.5)
+                    if "SparkActivity" in foco and tocados[-2:] == ["nada", "nada"] and tocados.count("voltar") < 2:
+                        self.tecla(4)  # página do Promover que ficou branca: volta e entra de novo
+                        tocados.append("voltar")
+                        time.sleep(2)
+                        continue
+                    time.sleep(2)
                     tocados.append("nada")
                     if tocados[-3:] == ["nada"] * 3:
                         break
@@ -2489,7 +2586,7 @@ class Adb:
                     break
                 tocados.append(passo[0])
                 self._tocar(passo[1])
-                time.sleep(4 if passo[0] in ("continuar", "comecar") else 2.5)  # o site demora a abrir
+                time.sleep(4 if passo[0] in ("continuar", "comecar", "promover") else 2.5)  # o site demora a abrir
             self.ui.put(("gerenciador", "erro", "não achei a próxima tela. Abra o TikTok em Perfil → ☰ → "
                                                 "TikTok Studio → Promover e tente de novo"))
         except AdbErro as e:

@@ -191,6 +191,11 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   imposto (CNPJ, estado, endereço, CEP). Nos dois ele **para**: quem confere escolhe o Industry e toca em
   Continue / Confirm (o CNPJ não muda depois de enviado). Clicar de novo continua de onde parou. O
   `input text` não digita acento: com o modo Digitar (ADBKeyBoard) ligado, o nome vai com acento.
+  Pode começar de qualquer aba do TikTok: vai sozinho em Perfil → ☰ → TikTok Studio → Promover, em
+  português ou inglês. Botões que o app desenha sem nome (o Promover do Studio, as páginas do Promover) são
+  achados pelo leitor de texto do Windows na imagem da tela. Fecha a janelinha "Welcome to Promote", toca
+  em Retry se a página der erro, e avisa quando o TikTok diz que o Promover está indisponível ou quando a
+  conta não mostra o aviso do Ads Manager (costuma aparecer só em conta profissional).
 - **Data de nascimento (TikTok):** a roleta do TikTok não tem texto na tela ("Month/Day/Year picker"). O
   painel mexe o ano uma linha (o campo de cima passa a mostrar a data das roletas), calcula as linhas de
   mês, dia e ano, gira tudo seguido e confere no fim; se errar, volta ao jeito lento que confere cada arrasto.
