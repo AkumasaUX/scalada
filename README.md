@@ -92,6 +92,12 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     Gerenciador…) sempre esperam terminar antes do próximo passo.
   - As gravações ficam em `gravacoes/<pasta>/<nome>.json`, ao lado do painel: dá para copiar a pasta para
     outro PC. A gravação única da versão anterior vira `gravacoes/Geral/Gravação 1`.
+  - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
+    apaga de uma vez; a pasta que fica vazia some (menos a Geral). A caixinha **Limpar também as fotos que o
+    painel mandou para o celular** apaga a pasta `Pictures/Perfil` do emulador (as fotos de perfil e do CNPJ
+    que foram se acumulando na galeria); as fotos da aba Fotos no PC continuam.
+  - Se o adb der erro no meio de uma gravação com botões (login, Gerenciador…), ela para e diz em que passo
+    parou, em vez de ficar esperando para sempre.
   - Funciona com o jogo em pé ou deitado. Se o jogo mudar de layout, grave de novo. Se a caixa demorar
     para abrir e o texto se perder, aumente `atraso_toque_ms` (padrão 500). Com a tela do emulador apagada
     os toques se perdem.

@@ -15,7 +15,7 @@ $Imagem = "system-images;android-36.1;google_apis_playstore;x86_64"
 $Aparelho = "medium_phone"
 # Mesmos ajustes que o painel usa (CONFIG_LEVE no painel_textos.py) + memória, núcleos e vídeo.
 $Ajustes = [ordered]@{
-    "PlayStore.enabled" = "true"; "hw.keyboard" = "yes"; "disk.dataPartition.size" = "6G"
+    "PlayStore.enabled" = "true"; "hw.keyboard" = "yes"; "disk.dataPartition.size" = "12G"
     "hw.ramSize" = "4096"; "hw.cpu.ncore" = "2"; "vm.heapSize" = "384"
     "hw.gpu.enabled" = "yes"; "hw.gpu.mode" = "swiftshader_indirect"
     "hw.camera.back" = "none"; "hw.camera.front" = "none"; "hw.audioInput" = "no"; "hw.gps" = "no"
