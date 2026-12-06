@@ -162,6 +162,10 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - **▶ Entrar no TikTok** (em cada conta): abre o TikTok e faz o login sozinho (Add another account → Use
     phone / email / username → Email / Username → e-mail → Continue → senha → Log in). Senhas com símbolos
     funcionam. Se o TikTok já estiver com uma conta entrada, avisa para sair dela antes.
+    Conta que já existe pode cair na verificação de "login suspeito", e no emulador essa página do app fica
+    branca. O painel percebe (tela SparkActivity sem nada), fecha o TikTok, entra pelo site
+    (tiktok.com, no Chrome do emulador: lá a verificação abre), espera até 5 min a pessoa pôr o código /
+    fazer o quebra-cabeça, e volta ao app para entrar de novo. Tudo com o mesmo clique.
   - **Grupos por e-mail:** com contas de finais diferentes, aparecem botões **Todas**, **gmail.com**,
     **outlook.com**… que mostram só as contas daquele final (`contas_dominio` no `textos.json`).
 - **Aba Empresa:** **+ Imagem do CNPJ** recebe o comprovante (PNG ou JPG, salvo em PNG na pasta `empresa`).

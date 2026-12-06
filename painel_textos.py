@@ -1867,12 +1867,82 @@ class Adb:
                 return texto
         return ""
 
-    def entrar_conta(self, email, senha):
+    def _foco(self):
+        return (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
+
+    def _verificacao_branca(self, espera_s=16):
+        """Depois do Log in: o TikTok abriu a verificação de "login suspeito" e ela ficou em branco?
+        (No emulador essa página do app não carrega.) Olha por até `espera_s` segundos."""
+        brancas = 0
+        fim = time.monotonic() + espera_s
+        while time.monotonic() < fim:
+            time.sleep(2.5)
+            foco = self._foco()
+            if "MainActivity" in foco:
+                return False  # entrou: já está no feed
+            if "SparkActivity" not in foco:
+                brancas = 0
+                continue
+            com_texto = [n for n in self.ler_tela() if n.get("package") == self.TIKTOK
+                         and (n.get("text") or n.get("content-desc"))]
+            brancas = 0 if com_texto else brancas + 1
+            if brancas >= 2:
+                return True
+        return False
+
+    CHROME = "com.android.chrome"
+    SITE_LOGIN = "https://www.tiktok.com/login/phone-or-email/email"
+
+    def _entrar_pelo_site(self, email, senha, espera_s=300):
+        """Entra na conta pelo site do TikTok no Chrome do emulador (lá a verificação de segurança abre).
+        Põe e-mail e senha, toca em Log in e espera a pessoa pôr o código / fazer o quebra-cabeça.
+        Devolve (ok, detalhe)."""
+        self.shell("am", "start", "-n", f"{self.CHROME}/com.google.android.apps.chrome.Main",
+                   "-a", "android.intent.action.VIEW", "-d", self.SITE_LOGIN)
+        digitado = avisou = False
+        inicio = time.monotonic()
+        while time.monotonic() - inicio < espera_s:
+            time.sleep(2)
+            nos = [n for n in self.ler_tela() if n.get("package") == self.CHROME]
+            if not nos:
+                continue
+            pular = self._achar(nos, "stay signed out", "no thanks", "use without an account", "got it",
+                                "accept & continue", "continuar sem conta", "não, obrigado")
+            if pular:  # telas de boas-vindas do Chrome
+                self._tocar(pular)
+                continue
+            url = next((n.get("text") or "" for n in nos if n.get("resource-id", "").endswith("url_bar")), "")
+            if "tiktok.com" in url and "login" not in url:
+                return True, "" if digitado else "o site já estava entrado"
+            if digitado:
+                if not avisou and time.monotonic() - inicio > 25:
+                    avisou = True
+                    self.ui.put(("login_aviso", "Se o site pedir código ou quebra-cabeça, faça no Chrome do "
+                                                "emulador. O painel espera e depois volta ao app sozinho."))
+                continue
+            campos = [n for n in nos if "EditText" in n.get("class", "")
+                      and not n.get("resource-id", "").endswith("url_bar")]
+            senha_c = next((n for n in campos if n.get("password") == "true"), None)
+            email_c = next((n for n in campos if senha_c and n is not senha_c and n["y"] < senha_c["y"]), None)
+            if not (senha_c and email_c):
+                if time.monotonic() - inicio > 60:
+                    return False, "o site do TikTok não abriu a tela de login no Chrome"
+                continue
+            self._digitar_no_campo(email_c, email)
+            self._digitar_no_campo(senha_c, senha)
+            self._fechar_teclado()
+            botoes = [n for n in self.ler_tela() if n.get("package") == self.CHROME and self._rotulo(n) == "log in"]
+            if botoes:
+                self._tocar(max(botoes, key=lambda n: n["y"]))  # o botão (o título "Log in" fica em cima)
+            digitado = True
+        return False, "o login pelo site não terminou a tempo. Termine no Chrome e clique de novo"
+
+    def entrar_conta(self, email, senha, pelo_site=False):
         """Abre o TikTok e entra na conta: Add another account → Use phone / email / username →
-        Email / Username → e-mail → Continue → senha → Log in. Manda ("login", ok, detalhe)."""
+        Email / Username → e-mail → Continue → senha → Log in. Se a verificação de segurança do app ficar
+        em branco (emulador), entra pelo site no Chrome e volta ao app. Manda ("login", ok, detalhe)."""
         try:
-            foco = (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
-            if self.TIKTOK not in foco:
+            if self.TIKTOK not in self._foco():
                 self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
                 time.sleep(6)
             email_feito = False
@@ -1880,6 +1950,8 @@ class Adb:
             for _ in range(14):
                 nos = self.ler_tela()
                 if not any(n.get("package") == self.TIKTOK for n in nos):
+                    if self._achar(nos, "use your account for tiktok", "usar sua conta para o tiktok"):
+                        self.tecla(4)  # "entrar com a conta Google do emulador?": não, é outra conta
                     time.sleep(1.5)
                     continue
                 senha_campo = next((n for n in nos if "EditText" in n.get("class", "")
@@ -1888,7 +1960,21 @@ class Adb:
                 if senha_campo:
                     self._digitar_no_campo(senha_campo, senha)
                     botao = self._tocar_botao_login()
-                    return self.ui.put(("login", True, botao))
+                    if not self._verificacao_branca():
+                        return self.ui.put(("login", True, botao))
+                    self.shell("am", "force-stop", self.TIKTOK)  # a tela branca não deixa voltar
+                    if pelo_site:
+                        return self.ui.put(("login", False, "entrei pelo site, mas o app pediu a verificação de "
+                                                            "novo. Se o site estava com outra conta, saia dela "
+                                                            "no Chrome e clique de novo"))
+                    self.ui.put(("login_aviso", "O app pediu a verificação de segurança (que fica branca no "
+                                                "emulador). Entrando pelo site no Chrome…"))
+                    ok, detalhe = self._entrar_pelo_site(email, senha)
+                    if not ok:
+                        return self.ui.put(("login", False, detalhe))
+                    self.ui.put(("login_aviso", "Entrou pelo site. Voltando ao app do TikTok…"))
+                    self.shell("am", "force-stop", self.TIKTOK)
+                    return self.entrar_conta(email, senha, pelo_site=True)
                 email_campo = next((n for n in nos if "EditText" in n.get("class", "")
                                     and re.search(r"email|username|e-mail|usuário",
                                                   (n.get("hint") or "").lower())), None)
@@ -3601,6 +3687,10 @@ class Painel:
                     self.receber_gerenciador(msg[1], msg[2])
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
+                elif msg[0] == "login_aviso":
+                    self.status(msg[1])
+                    if self.pg:
+                        self.pg.status(msg[1])
                 elif msg[0] == "login":
                     _, ok, detalhe = msg
                     if ok:
