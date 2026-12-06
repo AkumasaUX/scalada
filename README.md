@@ -200,6 +200,9 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   achados pelo leitor de texto do Windows na imagem da tela. Fecha a janelinha "Welcome to Promote", toca
   em Retry se a página der erro, e avisa quando o TikTok diz que o Promover está indisponível ou quando a
   conta não mostra o aviso do Ads Manager (costuma aparecer só em conta profissional).
+  A imagem do CNPJ guardada na aba Empresa vai sozinha para a galeria do emulador (como `cnpj_...`, a mais
+  nova). Se um dos formulários tiver botão de enviar documento (Upload / Carregar), o painel toca nele e
+  escolhe essa imagem, pelo seletor de fotos ou pela lista de arquivos.
 - **Data de nascimento (TikTok):** a roleta do TikTok não tem texto na tela ("Month/Day/Year picker"). O
   painel mexe o ano uma linha (o campo de cima passa a mostrar a data das roletas), calcula as linhas de
   mês, dia e ano, gira tudo seguido e confere no fim; se errar, volta ao jeito lento que confere cada arrasto.

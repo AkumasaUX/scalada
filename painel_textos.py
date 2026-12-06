@@ -2503,10 +2503,60 @@ class Adb:
         return [{"text": t, "x": (x1 + x2) // 2, "y": (y1 + y2) // 2, "x1": x1, "y1": y1, "w": x2 - x1,
                  "h": y2 - y1, "package": pacote, "ocr": "1"} for x1, y1, x2, y2, t in linhas]
 
-    def conectar_gerenciador(self, lista_dados):
+    ROTULOS_ANEXO = ("upload", "carregar", "enviar arquivo", "anexar", "selecionar arquivo", "select file",
+                     "choose file", "escolher arquivo", "add file", "adicionar arquivo")
+    PACOTES_SELETOR = ("photopicker", "documentsui", "providers.media", "android.intentresolver")
+
+    def _anexar_cnpj(self):
+        """Se o formulário tiver botão de enviar documento, toca nele e escolhe a imagem do CNPJ (que o painel
+        pôs na galeria como cnpj_...). Devolve "anexada", "escolher" (abriu a lista mas não achei a imagem)
+        ou "" (o formulário não pede imagem)."""
+        alvo = None
+        for volta in range(4):
+            nos = self.ler_tela()
+            alvo = self._achar(nos, *self.ROTULOS_ANEXO, inicio=True)
+            if alvo or volta == 3:
+                break
+            self._rolar(nos)
+        if not alvo:
+            return ""
+        self._tocar(alvo)
+        escolheu = False
+        for _ in range(8):
+            time.sleep(2.5)
+            foco = self._foco()
+            nos = self.ler_tela()
+            if not any(p in foco for p in self.PACOTES_SELETOR) and not any(
+                    p in n.get("package", "") for n in nos[:3] for p in self.PACOTES_SELETOR):
+                if escolheu:
+                    return "anexada"
+                opcao = self._achar(nos, "files", "arquivos", "browse", "procurar", "photos", "fotos",
+                                    "gallery", "galeria")  # menu do Chrome: de onde pegar o arquivo
+                if opcao:
+                    self._tocar(opcao)
+                continue
+            confirmar = self._achar(nos, "done", "add", "concluido", "adicionar", "select", "selecionar",
+                                    "ok", "open", "abrir")
+            if escolheu and confirmar:
+                self._tocar(confirmar)
+                continue
+            arquivo = next((n for n in nos if self._rotulo(n).startswith("cnpj_")), None)  # lista de arquivos
+            fotos = [n for n in nos if re.match(r"(photo|foto|image|imagem)", self._rotulo(n))]  # seletor de fotos
+            escolha = arquivo or (min(fotos, key=lambda n: (n["y"], n["x"])) if fotos else None)
+            if escolha and not escolheu:
+                self._tocar(escolha)
+                escolheu = True
+        return "anexada" if escolheu else "escolher"
+
+    def conectar_gerenciador(self, lista_dados, imagem=""):
         """Vai sozinho pelas telas da ligação Promover → Gerenciador de Anúncios e preenche os formulários
         com os dados do CNPJ. Para antes de Continue/Confirm. Manda ("gerenciador", estado, detalhe)."""
         dados = self._dados_empresa(lista_dados)
+        if imagem and os.path.isfile(imagem):  # deixa a imagem do CNPJ pronta (a mais nova da galeria)
+            try:
+                self.enviar_foto(imagem, prefixo="cnpj", avisar=False)
+            except AdbErro:
+                pass
         if self.email_login:
             self.preparar_codigo_auto(self.email_login)
         razao = dados.get("Razão social", "")
@@ -2559,7 +2609,8 @@ class Adb:
                 if "tax status" in todos or "postal code" in todos:  # 2º formulário: imposto
                     feitos, _ = self._preencher_formulario(dados)
                     estado = self._escolher_estado(dados.get("UF", ""))
-                    return self.ui.put(("gerenciador", "imposto", (feitos, estado)))
+                    anexo = self._anexar_cnpj() if imagem else ""
+                    return self.ui.put(("gerenciador", "imposto", (feitos, estado, anexo)))
                 if "integrate promote" in todos or "business name" in todos:  # 1º formulário: empresa
                     ddi = self._acertar_ddi()  # antes do número: trocar o país pode limpar o campo
                     for _ in range(4):  # volta ao topo do formulário
@@ -2571,7 +2622,8 @@ class Adb:
                     if termos:
                         self._marcar_termo(termos, "by clicking here, you agree to tiktok commercial")
                     acento = acento_perdido and "Razão social" in feitos
-                    return self.ui.put(("gerenciador", "empresa", (feitos, ddi, acento)))
+                    anexo = self._anexar_cnpj() if imagem else ""
+                    return self.ui.put(("gerenciador", "empresa", (feitos, ddi, acento, anexo)))
 
                 passo = None
                 no_studio = (any(t in todos for t in self.TELA_STUDIO)  # ou o título "TikTok Studio" lá em cima
@@ -3053,11 +3105,11 @@ class Adb:
         except AdbErro as e:
             self.ui.put(("data", False, str(e)))
 
-    def enviar_foto(self, caminho):
+    def enviar_foto(self, caminho, prefixo="perfil", avisar=True):
         """Copia a foto para a galeria do emulador (Pictures/Perfil), como a mais nova de todas."""
         serial = self._serial()
         ext = os.path.splitext(caminho)[1].lower() or ".jpg"
-        destino = f"{PASTA_FOTOS_ANDROID}/perfil_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+        destino = f"{PASTA_FOTOS_ANDROID}/{prefixo}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
         self._rodar(["-s", serial, "shell", "mkdir", "-p", PASTA_FOTOS_ANDROID])
         self._rodar(["-s", serial, "push", caminho, destino], timeout=60)
         self._rodar(["-s", serial, "shell", "touch", destino])  # data de agora: aparece primeiro na galeria
@@ -3066,7 +3118,8 @@ class Adb:
                          "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + destino])
         except AdbErro:
             pass
-        self.ui.put(("foto_enviada", os.path.basename(caminho)))
+        if avisar:
+            self.ui.put(("foto_enviada", os.path.basename(caminho)))
 
     def curtir(self):
         """Toque duplo no meio do vídeo do TikTok ou do TikTok Studio (só curte, nunca tira a curtida)."""
@@ -4585,22 +4638,27 @@ class Painel:
 
         def lista(feitos):
             return ", ".join(nomes.get(f, f) for f in dict.fromkeys(feitos)) or "nada (já estava preenchido)"
+
+        def anexo(det, i):
+            a = det[i] if len(det) > i else ""
+            return {"anexada": "; anexei a imagem do CNPJ",
+                    "escolher": "; abri a escolha da imagem: toque na imagem do CNPJ (a mais nova)"}.get(a, "")
         if estado == "pronto":
             aviso, tipo = "Pronto: o Promover está ligado ao Gerenciador de Anúncios.", "ok"
         elif estado == "euro":
             aviso, tipo = ("Esta conta do Promover está em euro: por enquanto o painel só liga contas em "
                            "real (BRL)."), "erro"
         elif estado == "empresa":
-            feitos, ddi, acento = detalhe
-            aviso = (f"Formulário da empresa: pus {lista(feitos)}"
+            feitos, ddi, acento = detalhe[:3]
+            aviso = (f"Formulário da empresa: pus {lista(feitos)}" + anexo(detalhe, 3)
                      + ("" if ddi else "; troque o código do telefone para BR +55")
                      + ("; o nome foi sem acento: ponha os acentos iguais ao comprovante (ou ligue o modo "
                         "Digitar e clique de novo)" if acento else "")
                      + ". Escolha o Industry, confira e toque em Continue. Depois clique aqui de novo.")
             tipo = "ok"
         elif estado == "imposto":
-            feitos, estado_uf = detalhe
-            aviso = (f"Formulário do CNPJ: pus {lista(feitos)}"
+            feitos, estado_uf = detalhe[:2]
+            aviso = (f"Formulário do CNPJ: pus {lista(feitos)}" + anexo(detalhe, 2)
                      + (f" e o estado {estado_uf}" if estado_uf else "; escolha o estado (State/Province)")
                      + ". Confira bem (o CNPJ não muda depois) e toque em Confirm.")
             tipo = "ok"
@@ -7688,7 +7746,9 @@ class PainelGravacoes:
         if self.gravacao:
             self.status("Termine ou cancele a gravação antes.", "erro")
             return
-        self.p.adb.agendar(self.p.adb.conectar_gerenciador, self.cfg["empresas"][i].get("dados") or [])
+        e = self.cfg["empresas"][i]
+        imagem = os.path.join(DIR_EMPRESA, e["imagem"]) if e.get("imagem") else ""
+        self.p.adb.agendar(self.p.adb.conectar_gerenciador, e.get("dados") or [], imagem)
         self.status("Ligando o Promover ao Gerenciador de Anúncios… não mexa no emulador.")
 
     def mandar_cnpj_galeria(self, i):
