@@ -65,13 +65,15 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     quiser, continue gravando o que vem depois do texto (ex.: tocar em Enviar) e clique em **Concluir**.
     Dê um nome e escolha a pasta. **Desfazer** apaga o último passo; "● Gravando · cancelar" desiste.
     Sem "Texto aqui", o texto entra depois do último toque (um toque só = marcar a caixa).
-  - **Botões do painel na mesma gravação:** durante o **● Gravar nova** dá para ir às abas Contas e Empresa e
-    clicar em **▶ Pelo app**, **Pelo Chrome**, **Colar e-mail/senha** e **⇄ Conectar ao Gerenciador**: cada
-    botão faz o que faz e entra na gravação, junto com os toques no emulador (faixa vermelha "● Gravando"
-    com Concluir/Cancelar). Uma gravação com login vira um botão **⚡ nome** em cada conta (até 3): faz tudo
-    com **aquela** conta, esperando cada passo terminar (o login entrar, o Gerenciador chegar aos
-    formulários) e para com aviso se um falhar. O ▶ dela pergunta a conta. Ela não fica "em uso" antes das
-    mensagens. Rotinas da versão anterior viram gravações na pasta Rotinas.
+  - **Botões do painel na mesma gravação (todas as abas):** durante o **● Gravar nova** dá para usar
+    qualquer aba (faixa vermelha "● Gravando" com Concluir/Cancelar em todas). Os botões que fazem algo no
+    emulador entram na gravação junto com os toques, e no replay fazem assim:
+    E-mails: Colar e-mail (o da conta do ⚡, ou o mesmo), Colar código (**espera o código novo** chegar,
+    até 3 min), Colar assunto. Senhas: Gerar nova (gera outra) e Colar (a mais nova). Bio: Sortear (sorteia
+    de novo) ou a frase clicada. Fotos: a mesma foto. Empresa: Preencher sozinho, imagem do CNPJ,
+    ⇄ Gerenciador, Colar de cada dado. Contas: Colar e-mail/senha, ▶ Pelo app, Pelo Chrome (com a conta do ⚡).
+    Uma gravação com login vira um botão **⚡ nome** em cada conta (até 3), que espera cada passo terminar
+    e para com aviso se um falhar. O ▶ dela pergunta a conta. Ela não fica "em uso" antes das mensagens.
   - **Pastas:** **+ Pasta** cria uma; clicar no nome abre ou fecha. Botão direito numa pasta: gravar nova
     nela, renomear, apagar. Botão direito numa gravação: usar, replay, testar até a caixa, renomear, mover
     para outra pasta, duplicar, exportar cópia, apagar. Em **⋯**: importar gravações (`.json`), abrir a
