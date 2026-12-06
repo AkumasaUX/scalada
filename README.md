@@ -102,6 +102,10 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - O texto vai do mesmo jeito que as mensagens: faz antes a gravação em uso, depois cola (ou digita).
   - Em **⋯**: atualizar agora, trocar servidor ou token, desconectar (apaga o token deste PC).
   - O token fica salvo em `textos.json`, ao lado do painel. Não compartilhe esse arquivo.
+- **Emulador travado:** a cada minuto o painel confere se o Android do emulador responde. Se não responder
+  2 vezes seguidas, reinicia o adb; na 3ª, fecha o emulador e liga de novo sozinho (cold boot) e avisa. Não
+  mexe enquanto o emulador está ligando ou reiniciando de propósito. Antes de ligar, apaga as travas
+  (`*.lock`) que um fechamento à força deixa na pasta do aparelho e que impediriam o emulador de abrir.
 - **Ligar emulador:** quando não há janela de emulador aberta, aparece no topo do painel um botão grande
   **▶ Ligar emulador** (também em ⚙ → Ligar emulador). Ele abre o aparelho virtual do Android Studio e avisa
   quando o Android terminou de ligar. Se houver mais de um aparelho, escolha em ⚙ → Ligar emulador. O painel

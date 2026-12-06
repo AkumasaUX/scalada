@@ -1810,6 +1810,7 @@ class Adb:
     def reiniciar_android(self, motivo):
         """Reinicia o Android do emulador (apaga os restos de instalações que falharam) e espera ligar."""
         self.avisar(f"{motivo}: reiniciando o Android do emulador para limpar… (uns 2 minutos)")
+        self.mexendo_emulador_ate = time.monotonic() + 360  # o vigia de travamento espera
         serial = self._serial()
         self._rodar(["-s", serial, "reboot"], timeout=60)
         time.sleep(20)
@@ -2570,6 +2571,14 @@ class Adb:
                 pass
         if self.email_login:
             self.preparar_codigo_auto(self.email_login)
+        try:
+            foco = self._foco()
+            if self.TIKTOK not in foco and TIKTOK_STUDIO not in foco and self.CHROME not in foco:
+                self.avisar("Abrindo o TikTok…")  # emulador recém-ligado ou o TikTok fechado: abre sozinho
+                self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
+                time.sleep(10)
+        except AdbErro:
+            pass
         razao = dados.get("Razão social", "")
         sem_acento = self._sem_acento(razao).lower()
         acento_perdido = razao != self._sem_acento(razao) and not getattr(self, "adbkb_ativo", False)
@@ -3350,6 +3359,7 @@ class Adb:
             time.sleep(2)
 
     def reinstalar_emulador(self, avd=None):
+        self.mexendo_emulador_ate = time.monotonic() + 1200  # o vigia de travamento espera
         self.ui.put(("emulador", "ligando", ""))
         try:
             emu, avds = self.listar_avds()
@@ -3463,6 +3473,8 @@ class Adb:
         if not avds:
             raise AdbErro("Nenhum aparelho virtual criado. Crie um no Android Studio (Device Manager).")
         avd = next((a for a in (avd, self.cfg.get("avd")) if a in avds), avds[0])
+        self.mexendo_emulador_ate = max(getattr(self, "mexendo_emulador_ate", 0), time.monotonic() + limite_s + 60)
+        self._tirar_travas_velhas(avd)
         self.avisar(aviso or f"Ligando o emulador ({avd})… pode levar até 1 minuto.")
         self._serial_guardado = (None, 0.0)
         self._config_leve(avd)
@@ -3635,6 +3647,69 @@ class Adb:
     def remover_proxy(self):
         self._tirar_proxy()
         self.ui.put(("proxy", "removido"))
+
+    @staticmethod
+    def _qemu_rodando():
+        if not WINDOWS:
+            return False
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq qemu-system-x86_64.exe", "/NH"], capture_output=True,
+                           text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+        return "qemu-system" in r.stdout
+
+    def _tirar_travas_velhas(self, avd):
+        """Fechar o emulador à força (ou ele travar) deixa arquivos *.lock na pasta do aparelho: com eles o
+        emulador acha que já está aberto e não liga. Só apaga se nenhum emulador estiver rodando."""
+        pasta = self.pasta_avd(avd)
+        if not pasta or self._qemu_rodando():
+            return
+        for nome in os.listdir(pasta):
+            if nome.endswith(".lock"):
+                caminho = os.path.join(pasta, nome)
+                try:
+                    shutil.rmtree(caminho) if os.path.isdir(caminho) else os.remove(caminho)
+                except OSError:
+                    pass
+
+    falhas_resposta = 0
+    mexendo_emulador_ate = 0.0  # ligando/reiniciando de propósito até esse momento: não é travamento
+
+    def vigiar_travamento(self):
+        """Chamado a cada minuto. O emulador ligado que não responde (o Android travou, ou o adb embolou):
+        na 2ª vez reinicia o adb; na 3ª fecha o emulador e liga de novo (cold boot). Manda ("emulador", ...)."""
+        if not self._qemu_rodando() or time.monotonic() < self.mexendo_emulador_ate:
+            self.falhas_resposta = 0
+            return
+        try:
+            ligados = self._emuladores_adb()
+            serial = next(s for s, estado in ligados.items() if estado == "device")
+            if self._rodar(["-s", serial, "shell", "echo", "ok"], timeout=20).strip() == "ok":
+                self.falhas_resposta = 0
+                return
+        except (AdbErro, StopIteration):
+            pass
+        self.falhas_resposta += 1
+        if self.falhas_resposta == 2:
+            registrar("emulador sem resposta: reiniciando o adb")
+            subprocess.run(["taskkill", "/F", "/IM", "adb.exe"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+            self._serial_guardado = (None, 0.0)
+            return
+        if self.falhas_resposta < 3:
+            return
+        self.falhas_resposta = 0
+        registrar("emulador travado: fechando e ligando de novo")
+        self.ui.put(("emulador", "ligando", ""))
+        self.avisar("O emulador travou (não respondia). Estou fechando e ligando de novo… espere 1 minuto.",
+                    erro=True)
+        for exe in ("qemu-system-x86_64.exe", "emulator.exe", "adb.exe"):
+            subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        time.sleep(3)
+        try:
+            self._ligar_emulador(self.cfg.get("avd"), ["-no-snapshot-load"],
+                                 aviso="Ligando o emulador de novo (estava travado)…")
+        except AdbErro as e:
+            self.ui.put(("emulador", "falhou", str(e)))
 
     def vigiar_proxy(self):
         """Se o emulador está com um proxy que morreu, ele fica sem internet (o Android não avisa).
@@ -4550,6 +4625,10 @@ class Painel:
                     self.adb.vigiar_proxy()
                 except Exception:
                     registrar("ERRO ao conferir o proxy", sys.exc_info())
+            try:
+                self.adb.vigiar_travamento()
+            except Exception:
+                registrar("ERRO ao conferir se o emulador travou", sys.exc_info())
             time.sleep(60)
 
     def menu_proxy(self, widget):
