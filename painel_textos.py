@@ -753,7 +753,10 @@ def expandir(texto):
 
 # Botões do painel que entram numa gravação (além dos toques no emulador).
 NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo Chrome", "colar_email": "Colar e-mail",
-              "colar_senha": "Colar senha", "gerenciador": "⇄ Gerenciador"}
+              "colar_senha": "Colar senha", "gerenciador": "⇄ Gerenciador", "colar_codigo": "Colar código",
+              "colar_texto": "Colar texto", "gerar_senha": "Gerar senha", "colar_senha_nova": "Colar senha nova",
+              "bio_sortear": "Sortear bio", "bio": "Colar bio", "foto": "Mandar foto",
+              "empresa_preencher": "✎ Preencher empresa", "empresa_galeria": "Imagem do CNPJ"}
 ACOES_DA_CONTA = ("entrar_app", "entrar_chrome", "colar_email", "colar_senha")  # precisam de uma conta
 
 
@@ -4216,6 +4219,8 @@ class Painel:
                     self.pg.empresa_lida(*msg[1:])
                 elif msg[0] == "empresa_form":
                     _, feitos, resto = msg
+                    if self.pg:
+                        self.pg.rotina_evento("empresa_form", feitos is not None, resto)
                     if feitos is None:
                         self.status(f"Não consegui preencher: {resto}.", "erro")
                     elif feitos:
@@ -6223,9 +6228,6 @@ class PainelGravacoes:
     # --- aba de e-mails
 
     def mudar_aba(self, aba):
-        if self.gravacao and aba not in ("gravacoes", "contas", "empresa"):
-            self.status("Durante a gravação, use as abas Gravações, Contas e Empresa.", "erro")
-            return
         if aba != self.cfg.get("aba_direita"):  # dica da aba nova no rodapé
             self.status_txt, self.status_tipo = DICAS_ABA[aba], "info"
         self.cfg["aba_direita"] = aba
@@ -6234,7 +6236,7 @@ class PainelGravacoes:
 
     def emails_atualizados(self, mudou):
         """Chegou /status (ou erro) da API: redesenha a aba se ela estiver à mostra."""
-        if self.gravacao or not self.win.winfo_exists():
+        if not self.win.winfo_exists():
             return
         if self.cfg.get("aba_direita") == "contas" and self.assist and mudou:  # pode ter chegado o código
             if self.assist["passo"] == "codigo" and self.p.ultimo_codigo(self.assist["email"] or None,
@@ -6382,7 +6384,8 @@ class PainelGravacoes:
         acoes = tk.Frame(w, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
         acoes.columnconfigure((0, 1), weight=1, uniform="s")
-        p.botao(acoes, "Gerar nova", self.gerar_senha, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+        p.botao(acoes, "Gerar nova", lambda: self.fazer("gerar_senha"), "primario", fonte=p.fonte(-1, "bold"),
+                pady=8).grid(
             row=0, column=0, columnspan=2, sticky="ew")
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
 
@@ -6400,7 +6403,7 @@ class PainelGravacoes:
             botoes = tk.Frame(corpo, bg=t["surface"])
             botoes.pack(fill="x")
             botoes.columnconfigure((0, 1), weight=1, uniform="b")
-            p.botao(botoes, "Colar", lambda: self.colar(atual, f"senha {atual}"), "primario",
+            p.botao(botoes, "Colar", lambda: self.fazer("colar_senha_nova"), "primario",
                     fonte=p.fonte(-3, "bold"), pady=5, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
             p.botao(botoes, "Copiar", lambda: self.copiar_senha(atual), fonte=p.fonte(-3), pady=5, padx=4).grid(
                 row=0, column=1, sticky="ew")
@@ -6432,7 +6435,7 @@ class PainelGravacoes:
                              cursor="hand2")
                 b.pack(side="right")
                 for wdg in (linha, a, b):
-                    wdg.bind("<Button-1>", lambda e, s=senha: self.colar(s, f"senha {s}"))
+                    wdg.bind("<Button-1>", lambda e, s=senha: self.fazer("colar_texto", texto=s))
                     wdg.bind("<Button-3>", lambda e, s=senha: self.copiar_senha(s))
                     wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
                     wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
@@ -6889,7 +6892,11 @@ class PainelGravacoes:
                 partes[-1][1].append(x)
             else:
                 partes.append(("toques", [x]))
-        self.rotina_exec = {"nome": nome, "partes": partes, "i": 0, "conta": c, "espera": None}
+        d = self.p.email_dados  # e-mails que já estavam: o código que chegar depois é o novo
+        ignorar = {(m.get("data"), m.get("assunto")) for cx in (d["contas"] if d else [])
+                   for m in (cx.get("mensagens") or [])}
+        self.rotina_exec = {"nome": nome, "partes": partes, "i": 0, "conta": c, "espera": None,
+                            "ignorar": ignorar}
         self.rotina_proximo()
 
     def rotina_proximo(self):
@@ -6908,29 +6915,110 @@ class PainelGravacoes:
             ex["espera"] = "toques"
             self.p.adb.agendar(self.p.adb.repetir_passos, passo)
         else:
-            acao = passo["acao"]
-            if acao in ACOES_DA_CONTA and not c:
+            espera = self.fazer_acao(passo, c, ex)
+            if espera is None:  # não deu para fazer: fazer_acao já avisou
                 self.rotina_exec = None
-                self.atualizar_faixa_rotina()
-                return self.status("Esta gravação precisa de uma conta: use o botão ⚡ na conta.", "erro")
-            if acao in ("entrar_app", "entrar_chrome"):
-                ex["espera"] = "login"
-                if not (self.entrar_pelo_app if acao == "entrar_app" else self.entrar_pelo_chrome)(c):
-                    return self.parar_rotina(manter_status=True)
-            elif acao in ("colar_email", "colar_senha"):
-                self.colar_da_conta(c, acao[6:])
-                self.win.after(4000, self.rotina_proximo)
-            elif acao == "gerenciador":
-                empresas = self.cfg.get("empresas") or []
-                if not empresas:
-                    self.parar_rotina(manter_status=True)
-                    return self.status("A gravação precisa de uma empresa na aba Empresa (imagem do CNPJ).",
-                                       "erro")
-                i = next((n for n, e in enumerate(empresas)
-                          if passo.get("cnpj") and e.get("cnpj") == passo["cnpj"]), 0)
-                ex["espera"] = "gerenciador"
-                self.conectar_gerenciador(i)
+            elif isinstance(espera, str):
+                ex["espera"] = espera
+            else:
+                self.win.after(int(espera * 1000), self.rotina_proximo)
         self.atualizar_faixa_rotina()
+
+    def fazer(self, acao, _lbl=None, **dados):
+        """Botão de qualquer aba que faz algo no emulador: faz e, se estiver gravando, anota na gravação."""
+        if self.rotina_exec:
+            return self.status("Espere a gravação que está rodando terminar (ou clique em ■ Parar).", "erro")
+        self.rotina_anotar(acao, **dados)
+        self.fazer_acao({"acao": acao, **dados}, None, None, lbl=_lbl)
+
+    def _empresa_por_cnpj(self, cnpj):
+        empresas = self.cfg.get("empresas") or []
+        if not empresas:
+            self.status("Falta a empresa na aba Empresa (imagem do CNPJ).", "erro")
+            return None
+        return next((n for n, e in enumerate(empresas) if cnpj and e.get("cnpj") == cnpj), 0)
+
+    def fazer_acao(self, passo, c, ex, lbl=None):
+        """Faz um botão do painel. c: conta do ⚡ (ou None); ex: a gravação rodando (ou None: clique agora).
+        Devolve quanto esperar antes do próximo passo: segundos, um evento ("login", "gerenciador",
+        "empresa_form", "codigo") ou None se não deu para fazer."""
+        acao = passo["acao"]
+        if acao in ("entrar_app", "entrar_chrome", "colar_senha") and not c:
+            self.status("Esta gravação precisa de uma conta: use o botão ⚡ na conta.", "erro")
+            return None
+        if acao in ("entrar_app", "entrar_chrome"):
+            ok = (self.entrar_pelo_app if acao == "entrar_app" else self.entrar_pelo_chrome)(c)
+            return "login" if ok else None
+        if acao in ("colar_email", "colar_senha"):
+            if c:
+                self.colar_da_conta(c, acao[6:])
+            elif passo.get("email"):
+                self.colar(passo["email"], passo["email"])
+            else:
+                self.status("Esta gravação precisa de uma conta: use o botão ⚡ na conta.", "erro")
+                return None
+            return 4
+        if acao == "colar_codigo":
+            if ex is None:  # clique agora: cola o código da tela
+                self.colar(passo.get("codigo", ""), f"código {passo.get('codigo', '')}")
+                return 4
+            email = c["email"] if c else passo.get("email") or None
+            self._esperar_codigo(email, ex, time.monotonic() + 180)
+            return "codigo"
+        if acao == "colar_texto":
+            self.colar(passo.get("texto", ""), passo.get("texto", "")[:40], direto=passo.get("direto", False))
+            return 4
+        if acao == "gerar_senha":
+            senha = self.nova_senha()
+            if self.cfg.get("aba_direita") == "senhas":
+                self.construir()
+            self.status(f"Senha nova: {senha}. Clique em Colar para mandar ao emulador.", "ok")
+            return 1
+        if acao == "colar_senha_nova":
+            if not self.cfg["senhas"]:
+                self.nova_senha()
+            atual = self.cfg["senhas"][0]["senha"]
+            self.colar(atual, f"senha {atual}")
+            return 4
+        if acao == "bio_sortear":
+            return 4 if self.p.sortear_bio() else None
+        if acao == "bio":
+            self.colar_bio(passo.get("frase", ""))
+            return 4
+        if acao == "foto":
+            if not os.path.isfile(os.path.join(DIR_FOTOS, passo.get("nome", ""))):
+                self.status(f"A foto {passo.get('nome', '')} não está mais na aba Fotos.", "erro")
+                return None
+            self.enviar_foto(passo["nome"], lbl)
+            return 6
+        if acao in ("empresa_preencher", "empresa_galeria", "gerenciador"):
+            i = self._empresa_por_cnpj(passo.get("cnpj", ""))
+            if i is None:
+                return None
+            if acao == "empresa_preencher":
+                self.preencher_form_empresa(i)
+                return "empresa_form"
+            if acao == "empresa_galeria":
+                self.mandar_cnpj_galeria(i)
+                return 6
+            self.conectar_gerenciador(i)
+            return "gerenciador"
+        return 2
+
+    def _esperar_codigo(self, email, ex, prazo):
+        """Replay de "Colar código": espera chegar um código novo na Caixa de Recebimento e cola."""
+        if self.rotina_exec is not ex:
+            return
+        achado = self.p.ultimo_codigo(email, ex["ignorar"])
+        if achado:
+            codigo = achado[0]
+            self.colar(codigo, f"código {codigo}")
+            self.win.after(1500, lambda: self.rotina_evento("codigo", True))
+            return
+        if time.monotonic() > prazo:
+            return self.rotina_evento("codigo", False, "o código não chegou no e-mail em 3 minutos")
+        self.status("Esperando o código chegar no e-mail…")
+        self.win.after(3000, lambda: self._esperar_codigo(email, ex, prazo))
 
     def rotina_evento(self, tipo, ok, detalhe=""):
         """Um login, o Gerenciador ou os toques terminaram: segue para o próximo passo ou para."""
@@ -6981,7 +7069,7 @@ class PainelGravacoes:
         lbl = getattr(self, "lbl_rotina", None)
         precisa = bool(self.gravacao) or bool(self.rotina_exec)
         if not lbl or not lbl.winfo_exists():
-            if (precisa or lbl) and self.cfg.get("aba_direita") in ("contas", "empresa"):
+            if (precisa or lbl) and self.cfg.get("aba_direita", "gravacoes") != "gravacoes":
                 self.construir()
             return
         if not precisa:
@@ -7715,7 +7803,8 @@ class PainelGravacoes:
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
         acoes.columnconfigure(0, weight=2, uniform="a")
         acoes.columnconfigure(1, weight=1, uniform="a")
-        p.botao(acoes, "Sortear e colar", self.sortear_bio, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+        p.botao(acoes, "Sortear e colar", lambda: self.fazer("bio_sortear"), "primario",
+                fonte=p.fonte(-1, "bold"), pady=8).grid(
             row=0, column=0, sticky="ew", padx=(0, 6))
         p.botao(acoes, "+ Nova", self.editar_bio, fonte=p.fonte(-1), pady=8).grid(row=0, column=1, sticky="ew")
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
@@ -7736,7 +7825,7 @@ class PainelGravacoes:
                 b.pack(fill="x")
                 wdgs.append(b)
             for wdg in wdgs:
-                wdg.bind("<Button-1>", lambda e, f=frase: self.colar_bio(f))
+                wdg.bind("<Button-1>", lambda e, f=frase: self.fazer("bio", frase=f))
                 wdg.bind("<Button-3>", lambda e, i=i, f=frase: self.menu_frase(e, i, f))
                 wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
                 wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
@@ -7759,9 +7848,6 @@ class PainelGravacoes:
         return img
 
     def enviar_foto(self, nome, lbl_usada=None):
-        if self.gravacao:
-            self.status("Termine ou cancele a gravação antes.", "erro")
-            return
         caminho = os.path.join(DIR_FOTOS, nome)
         if not os.path.isfile(caminho):
             self.construir()
@@ -7920,7 +8006,7 @@ class PainelGravacoes:
                            fg=t["muted"], cursor="hand2")
             lbl.pack()
             for wdg in (cel, foto, lbl):
-                wdg.bind("<Button-1>", lambda e, nm=nome, l=lbl: self.enviar_foto(nm, l))
+                wdg.bind("<Button-1>", lambda e, nm=nome, l=lbl: self.fazer("foto", nome=nm, _lbl=l))
                 wdg.bind("<Button-3>", lambda e, nm=nome, l=lbl: self.menu_foto(e, nm, l))
                 wdg.bind("<Enter>", lambda e, f=foto, i=img: f.configure(bg=t["accent"]) if i else None)
                 wdg.bind("<Leave>", lambda e, f=foto, i=img: f.configure(bg=t["border"]) if i else None)
@@ -7964,17 +8050,19 @@ class PainelGravacoes:
             for wdg in (corpo, titulo):
                 wdg.bind("<Button-3>", lambda ev, i=i: self.menu_uma_empresa(ev, i))
             if dados:
-                p.botao(corpo, "✎ Preencher sozinho", lambda i=i: self.preencher_form_empresa(i),
+                p.botao(corpo, "✎ Preencher sozinho",
+                        lambda i=i: self.fazer("empresa_preencher", cnpj=self.cfg["empresas"][i].get("cnpj", "")),
                         "primario", fonte=p.fonte(-2, "bold"), pady=6).pack(fill="x", pady=(6, 0))
                 p.botao(corpo, "⇄ Conectar ao Gerenciador", lambda i=i: self.conectar_gerenciador(i),
                         "primario", fonte=p.fonte(-3, "bold"), pady=5).pack(fill="x", pady=(6, 0))
             if e.get("imagem") and os.path.exists(os.path.join(DIR_EMPRESA, e["imagem"])):
-                p.botao(corpo, "Mandar a imagem para a galeria", lambda i=i: self.mandar_cnpj_galeria(i),
+                p.botao(corpo, "Mandar a imagem para a galeria",
+                        lambda i=i: self.fazer("empresa_galeria", cnpj=self.cfg["empresas"][i].get("cnpj", "")),
                         "primario", fonte=p.fonte(-4, "bold"), pady=4).pack(fill="x", pady=(6, 4))
             for rotulo, valor in dados:
                 linha = tk.Frame(corpo, bg=t["surface"])
                 linha.pack(fill="x", pady=(2, 0))
-                p.botao(linha, "Colar", lambda v=valor, r=rotulo: self.colar(v, r, direto=True), "primario",
+                p.botao(linha, "Colar", lambda v=valor: self.fazer("colar_texto", texto=v, direto=True), "primario",
                         fonte=p.fonte(-5, "bold"), pady=2, padx=6).pack(side="right", anchor="n", padx=(6, 0))
                 tk.Label(linha, text=rotulo, font=p.fonte(-6), bg=t["surface"], fg=t["muted"],
                          anchor="w").pack(fill="x")
@@ -8067,9 +8155,6 @@ class PainelGravacoes:
             self.construir()
 
     def preencher_form_empresa(self, i):
-        if self.gravacao:
-            self.status("Termine ou cancele a gravação antes.", "erro")
-            return
         self.p.adb.agendar(self.p.adb.preencher_empresa, self.cfg["empresas"][i].get("dados") or [])
         self.status("Preenchendo o formulário com os dados do CNPJ… não mexa no emulador.")
 
@@ -8240,9 +8325,9 @@ class PainelGravacoes:
         b.pack(fill="x")
         self.descricoes.extend([a, b])
         if codigo:
-            colar = lambda e: self.colar(codigo, f"código {codigo}")
+            colar = lambda e: self.fazer("colar_codigo", codigo=codigo, email=conta.get("email", ""))
         else:
-            colar = lambda e: self.colar(m.get("assunto", ""), f"assunto: {assunto}")
+            colar = lambda e: self.fazer("colar_texto", texto=m.get("assunto", ""))
         for wdg in (linha, a, b):
             wdg.bind("<Button-1>", colar)
             wdg.bind("<Enter>", lambda e: a.configure(fg=t["accent"]))
@@ -8283,18 +8368,20 @@ class PainelGravacoes:
         botoes = tk.Frame(corpo, bg=t["surface"])
         botoes.pack(fill="x", pady=(6, 0))
         botoes.columnconfigure((0, 1), weight=1, uniform="b")
-        p.botao(botoes, "Colar e-mail", lambda: self.colar(email, email), "primario", fonte=p.fonte(-4, "bold"),
+        p.botao(botoes, "Colar e-mail", lambda: self.fazer("colar_email", email=email), "primario",
+                fonte=p.fonte(-4, "bold"),
                 pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         ultimo = msgs[0].get("assunto", "") if msgs else ""
         codigo = achar_codigo(ultimo)
         if codigo:  # o código fica em destaque; o assunto inteiro vai para a linha de baixo
-            p.botao(botoes, f"Colar {codigo}", lambda: self.colar(codigo, f"código {codigo}"), "primario",
+            p.botao(botoes, f"Colar {codigo}", lambda: self.fazer("colar_codigo", codigo=codigo, email=email),
+                    "primario",
                     fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
-            p.botao(botoes, "Colar assunto inteiro", lambda: self.colar(ultimo, f"assunto: {ultimo}"),
+            p.botao(botoes, "Colar assunto inteiro", lambda: self.fazer("colar_texto", texto=ultimo),
                     "icone", fonte=p.fonte(-5), pady=2, padx=4).grid(row=1, column=0, columnspan=2,
                                                                      sticky="ew", pady=(4, 0))
         elif ultimo:
-            p.botao(botoes, "Colar assunto", lambda: self.colar(ultimo, f"assunto: {ultimo}"),
+            p.botao(botoes, "Colar assunto", lambda: self.fazer("colar_texto", texto=ultimo),
                     fonte=p.fonte(-4), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
         else:
             tk.Label(botoes, text="sem e-mails", font=p.fonte(-5), bg=t["surface"], fg=t["muted"]).grid(
@@ -8782,6 +8869,8 @@ class PainelGravacoes:
                         "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos,
                         "empresa": self.construir_empresa}
         if aba in construtores:
+            if aba not in ("contas", "empresa"):  # essas duas põem a faixa depois do subtítulo
+                self.faixa_rotina()
             return construtores[aba]()
         ativa = self.cfg.get("gravacao_ativa")
         sub = f"Em uso: {ativa[1]}" if ativa else "Nenhuma em uso: clique numa para usar"
