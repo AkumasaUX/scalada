@@ -2096,8 +2096,8 @@ class Adb:
 
     def entrar_conta(self, email, senha, pelo_site=False):
         """Abre o TikTok e entra na conta: Add another account → Use phone / email / username →
-        Email / Username → e-mail → Continue → senha → Log in. Se a verificação de segurança do app ficar
-        em branco (emulador), entra pelo site no Chrome e volta ao app. Manda ("login", ok, detalhe)."""
+        Email / Username → e-mail → Continue → senha → Log in. Só pelo app: se a verificação de segurança
+        ficar em branco (emulador), para e avisa, sem ir para o Chrome. Manda ("login", ok, detalhe)."""
         try:
             if self.TIKTOK not in self._foco():
                 self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
@@ -2123,16 +2123,8 @@ class Adb:
                     if resultado == "ok":
                         return self.ui.put(("login", True, botao))
                     self.shell("am", "force-stop", self.TIKTOK)  # a tela branca não deixa voltar
-                    if pelo_site:
-                        return self.ui.put(("login", False, self.MSG_VERIFICACAO))
-                    self.ui.put(("login_aviso", "O app pediu a verificação de segurança (que fica branca no "
-                                                "emulador). Entrando pelo site no Chrome…"))
-                    ok, detalhe = self._entrar_pelo_site(email, senha)
-                    if not ok:
-                        return self.ui.put(("login", False, detalhe))
-                    self.ui.put(("login_aviso", "Entrou pelo site. Voltando ao app do TikTok…"))
-                    self.shell("am", "force-stop", self.TIKTOK)
-                    return self.entrar_conta(email, senha, pelo_site=True)
+                    return self.ui.put(("login", False, self.MSG_VERIFICACAO + (
+                        "" if pelo_site else ". Se quiser, tente pelo botão Pelo Chrome")))
                 email_campo = next((n for n in nos if "EditText" in n.get("class", "")
                                     and re.search(r"email|username|e-mail|usuário",
                                                   (n.get("hint") or "").lower())), None)
@@ -3703,6 +3695,8 @@ class Painel:
         self.auto_falhas = 0       # falhas seguidas (3 = desliga sozinho)
         self.barra_auto = None
         self.resetando = False     # limpando/reinstalando o TikTok (botão ♻)
+        self.entrando_conta = ""   # e-mail da conta que está entrando (um login por vez)
+        self.entrando_desde = 0.0
         self.assist = None  # assistente de criar conta (fica aqui para sobreviver se o painel da direita fechar)
         self.migrar_passos_antigos()
         self.conferir_acoes()
@@ -3874,6 +3868,7 @@ class Painel:
                         self.pg.status(msg[1])
                 elif msg[0] == "login":
                     _, ok, detalhe = msg
+                    self.entrando_conta = ""
                     if ok:
                         self.status("E-mail e senha postos" + (f" e toquei em {detalhe.capitalize()}." if detalhe
                                                                else ". Toque em Log in."), "ok")
@@ -6235,8 +6230,8 @@ class PainelGravacoes:
     def menu_login(self, e, i):
         c = self.cfg["contas"][i]
         m = self.p.novo_menu()
-        m.add_command(label="Entrar no TikTok com esta conta", command=lambda: self.entrar_conta(c))
-        m.add_command(label="Entrar só pelo app (sem passar pelo site)", command=lambda: self.entrar_so_app(c))
+        m.add_command(label="Entrar direto pelo app", command=lambda: self.entrar_pelo_app(c))
+        m.add_command(label="Entrar pelo Chrome (site e depois o app)", command=lambda: self.entrar_pelo_chrome(c))
         m.add_separator()
         m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
         m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
@@ -6248,20 +6243,28 @@ class PainelGravacoes:
         m.add_command(label="Apagar", command=lambda: self.apagar_conta(i))
         m.tk_popup(e.x_root, e.y_root)
 
-    def entrar_conta(self, c):
+    def _pode_entrar(self, c):
         if not (c.get("email") and c.get("senha")):
             self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
-            return
-        self.p.adb.agendar(self.p.adb.entrar_site_e_app, c["email"], c["senha"])
-        self.status(f"Entrando com {c['email']}: primeiro pelo site, depois no app… não mexa no emulador. "
-                    "Quando o código chegar, o painel abre uma caixinha para colar.")
+            return False
+        if self.p.entrando_conta and time.monotonic() - self.p.entrando_desde < 600:
+            self.status(f"Espere terminar o login de {self.p.entrando_conta}.", "erro")  # um por vez: sem misturar
+            return False
+        self.p.entrando_conta, self.p.entrando_desde = c["email"], time.monotonic()
+        return True
 
-    def entrar_so_app(self, c):
-        if not (c.get("email") and c.get("senha")):
-            self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
-            return
-        self.p.adb.agendar(self.p.adb.entrar_conta, c["email"], c["senha"])
-        self.status(f"Entrando no app do TikTok com {c['email']}… não mexa no emulador.")
+    def entrar_pelo_chrome(self, c):
+        """Site do TikTok no Chrome do emulador e depois o app."""
+        if self._pode_entrar(c):
+            self.p.adb.agendar(self.p.adb.entrar_site_e_app, c["email"], c["senha"])
+            self.status(f"Entrando com {c['email']} pelo Chrome e depois no app… não mexa no emulador. "
+                        "Quando o código chegar, o painel abre uma caixinha para colar.")
+
+    def entrar_pelo_app(self, c):
+        """Só pelo app do TikTok (não abre o Chrome)."""
+        if self._pode_entrar(c):
+            self.p.adb.agendar(self.p.adb.entrar_conta, c["email"], c["senha"])
+            self.status(f"Entrando com {c['email']} direto pelo app do TikTok… não mexa no emulador.")
 
     def cartao_login(self, pai, i, c):
         p, t = self.p, self.p.t
@@ -6300,9 +6303,11 @@ class PainelGravacoes:
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         p.botao(botoes, "Colar senha", lambda: self.colar(c["senha"], "senha"), "primario",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
-        p.botao(botoes, "▶ Entrar no TikTok", lambda: self.entrar_conta(c), "primario",
-                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=0, columnspan=2, sticky="ew",
+        p.botao(botoes, "▶ Pelo app", lambda: self.entrar_pelo_app(c), "primario",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=0, sticky="ew", padx=(0, 4),
                                                                  pady=(4, 0))
+        p.botao(botoes, "Pelo Chrome", lambda: self.entrar_pelo_chrome(c), "neutro",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=1, sticky="ew", pady=(4, 0))
         for wdg in (corpo, topo, onde, quando, email, linha, senha):
             wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
 
