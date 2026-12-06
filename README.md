@@ -171,6 +171,10 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     feito no Chrome. Um login por vez (o painel recusa outro enquanto um está rodando).
     Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
     no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
+  - **📋 Guardar várias de uma vez:** cola uma lista (ou abre um bloco de notas .txt) com uma conta por
+    linha: `email senha`, `email|senha`, `email:senha`, ou "E-mail: …" com "Senha: …" na linha de baixo.
+    Links são ignorados. Mostra quantas achou antes de guardar; e-mail que já existe só tem a senha
+    atualizada. Cada conta vira um cartão com ▶ Pelo app e Pelo Chrome.
   - **Grupos por e-mail:** com contas de finais diferentes, aparecem botões **Todas**, **gmail.com**,
     **outlook.com**… que mostram só as contas daquele final (`contas_dominio` no `textos.json`).
 - **Aba Empresa:** **+ Imagem do CNPJ** recebe o comprovante (PNG ou JPG, salvo em PNG na pasta `empresa`).

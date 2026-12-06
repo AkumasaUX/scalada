@@ -260,6 +260,50 @@ def listas_senha(cfg):
     return listas
 
 
+RE_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+RE_ROTULO = re.compile(r"^\s*(senha|password|pass|pw|e-?mail|login|usu[aá]rio|user)\s*(?:[:=\-]\s*|\s+)", re.I)
+
+
+def ler_contas_em_lote(texto):
+    """Acha pares e-mail + senha num texto colado ou num bloco de notas.
+
+    Aceita uma conta por linha ("email senha", "email|senha", "email:senha", "email;senha",
+    com tab...) e também o e-mail numa linha com a senha na linha de baixo ("Senha: ...").
+    Links (maildrop etc.) são ignorados. Devolve (contas, linhas_sem_senha)."""
+    contas, sem_senha, pendente = [], [], None
+    for bruta in texto.splitlines():
+        linha = re.sub(r"https?://\S+", " ", bruta).strip()
+        if not linha:
+            continue
+        m = RE_EMAIL.search(linha)
+        if m:
+            if pendente:
+                sem_senha.append(pendente)
+            email = m.group(0)
+            resto = linha[m.end():]
+            resto = re.sub(r"^[\s|;:,\t/\-]+", "", resto)
+            resto = RE_ROTULO.sub("", resto)
+            senha = re.split(r"[\s|;\t]+", resto, maxsplit=1)[0] if resto else ""
+            if senha:
+                contas.append({"email": email, "senha": senha})
+                pendente = None
+            else:
+                pendente = email
+        elif pendente:
+            senha = re.split(r"[\s|;\t]+", RE_ROTULO.sub("", linha), maxsplit=1)[0]
+            if senha:
+                contas.append({"email": pendente, "senha": senha})
+                pendente = None
+    if pendente:
+        sem_senha.append(pendente)
+    vistos, unicas = set(), []
+    for c in reversed(contas):  # e-mail repetido: vale o que vem por último
+        if c["email"].lower() not in vistos:
+            vistos.add(c["email"].lower())
+            unicas.append(c)
+    return list(reversed(unicas)), sem_senha
+
+
 def gerar_senha(listas, evitar=()):
     """Nome + data + bicho, cada um com a inicial maiúscula (ex.: Julia2003Gato).
     Tenta não repetir as senhas de `evitar`."""
@@ -6066,6 +6110,11 @@ class PainelGravacoes:
         d = self.dialogo("Editar conta" if i is not None else "Guardar conta")
         tk.Label(d, text="Fica salvo só neste PC.", font=p.fonte(-4), bg=t["bg"], fg=t["muted"],
                  anchor="w").pack(fill="x")
+        if i is None:
+            varias = tk.Label(d, text="📋 Tem várias? Guardar todas de uma vez", font=p.fonte(-4, "underline"),
+                              bg=t["bg"], fg=t["accent"], anchor="w", cursor="hand2")
+            varias.pack(fill="x", pady=(4, 0))
+            varias.bind("<Button-1>", lambda e: (d.destroy(), self.importar_contas()))
         campos = {}
 
         def campo(chave, rotulo):
@@ -6133,6 +6182,125 @@ class PainelGravacoes:
         d.grab_set()
         ent_email.focus_set()
         return d
+
+    def importar_contas(self):
+        """Guarda várias contas de uma vez: colando o texto ou abrindo um bloco de notas (.txt)."""
+        p, t = self.p, self.p.t
+        d = self.dialogo("Guardar várias contas")
+        tk.Label(d, text="Cole aqui as contas, uma por linha: e-mail e senha.\n"
+                         "Ex.: fulano@gmail.com  Senha123   (pode ser com | ou : no meio)",
+                 font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left").pack(fill="x")
+        moldura = tk.Frame(d, bg=t["border"])
+        moldura.pack(fill="both", expand=True, pady=(8, 0))
+        caixa = tk.Text(moldura, font=p.fonte(-3), width=40, height=10, bg=t["input"], fg=t["text"],
+                        insertbackground=t["text"], relief="flat", bd=0, wrap="none", undo=True)
+        caixa.pack(fill="both", expand=True, padx=1, pady=1, ipadx=6, ipady=4)
+        botoes = tk.Frame(d, bg=t["bg"])
+        botoes.pack(fill="x", pady=(6, 0))
+        botoes.columnconfigure((0, 1), weight=1, uniform="i")
+        resumo = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left",
+                          wraplength=380)
+        resumo.pack(fill="x", pady=(8, 8))
+        achadas = []
+
+        def conferir(e=None):
+            contas, sem_senha = ler_contas_em_lote(caixa.get("1.0", "end"))
+            achadas[:] = contas
+            ja = {c["email"].lower() for c in self.cfg["contas"]}
+            novas = sum(c["email"].lower() not in ja for c in contas)
+            partes = []
+            if contas:
+                partes.append(f"Achei {len(contas)} conta{'s' if len(contas) != 1 else ''}: "
+                              f"{novas} nova{'s' if novas != 1 else ''}"
+                              + (f", {len(contas) - novas} já guardada(s) (a senha será atualizada)"
+                                 if len(contas) - novas else "") + ".")
+            if sem_senha:
+                partes.append("Sem senha (fica de fora): " + ", ".join(sem_senha[:3])
+                              + ("…" if len(sem_senha) > 3 else ""))
+            ruins = [c["email"] for c in contas if self.email_descartavel(c["email"])]
+            if ruins:
+                partes.append(f"⚠ {len(ruins)} com e-mail descartável: vão cair na tela branca do TikTok.")
+            resumo.configure(text="\n".join(partes) or "Nenhuma conta achada ainda.",
+                             fg=t["erro"] if (ruins or sem_senha) and contas else t["muted"])
+            btn_salvar.label.configure(text=f"Guardar {len(contas)}" if contas else "Guardar")
+
+        def colar():
+            try:
+                texto = d.clipboard_get()
+            except tk.TclError:
+                texto = ""
+            if texto.strip():
+                caixa.insert("end", ("\n" if caixa.get("1.0", "end").strip() else "") + texto)
+                conferir()
+
+        def abrir_arquivo():
+            nome = filedialog.askopenfilename(parent=d, title="Escolha o bloco de notas com as contas",
+                                              filetypes=[("Bloco de notas", "*.txt"), ("Todos", "*.*")])
+            if not nome:
+                return
+            for cod in ("utf-8-sig", "cp1252"):
+                try:
+                    with open(nome, encoding=cod) as f:
+                        texto = f.read()
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                return
+            caixa.insert("end", ("\n" if caixa.get("1.0", "end").strip() else "") + texto)
+            conferir()
+
+        p.botao(botoes, "Colar", colar, fonte=p.fonte(-3), pady=4).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(botoes, "Abrir bloco de notas…", abrir_arquivo, fonte=p.fonte(-3), pady=4).grid(
+            row=0, column=1, sticky="ew")
+
+        def salvar(e=None):
+            if not achadas:
+                resumo.configure(text="Cole as contas (e-mail e senha) primeiro.", fg=t["erro"])
+                return "break"
+            contas = self.cfg["contas"]
+            por_email = {c["email"].lower(): c for c in contas}
+            quando = time.strftime("%d/%m/%Y %H:%M")
+            novas = []
+            for c in achadas:
+                velha = por_email.get(c["email"].lower())
+                if velha:
+                    velha["senha"] = c["senha"]
+                else:
+                    novas.append({"email": c["email"], "senha": c["senha"], "onde": "TikTok",
+                                  "quando": quando, "nascimento": ""})
+            contas[0:0] = novas
+            self.senhas_visiveis.clear()
+            self.cfg["aba_direita"] = "contas"
+            self.cfg["contas_dominio"] = ""
+            self.p.salvar()
+            d.destroy()
+            self.construir()
+            self.status(f"{len(novas)} conta(s) nova(s) guardada(s)"
+                        + (f", {len(achadas) - len(novas)} atualizada(s)" if len(achadas) - len(novas) else "")
+                        + ".", "ok")
+            return "break"
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        btn_salvar = p.botao(linha, "Guardar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8)
+        btn_salvar.pack(side="left", fill="x", expand=True)
+        caixa.bind("<KeyRelease>", conferir)
+        caixa.bind("<<Paste>>", lambda e: d.after(50, conferir))
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        caixa.focus_set()
+        conferir()
+        if RE_EMAIL.search(self._area_de_transferencia()):
+            colar()  # já copiou a lista: aparece pronta
+        return d
+
+    def _area_de_transferencia(self):
+        try:
+            return self.win.clipboard_get()
+        except tk.TclError:
+            return ""
 
     def apagar_conta(self, i):
         c = self.cfg["contas"][i]
@@ -6322,6 +6490,7 @@ class PainelGravacoes:
         else:
             m.add_command(label="Criar conta passo a passo", command=self.assistente_iniciar)
         m.add_command(label="Guardar conta pronta…", command=self.editar_conta)
+        m.add_command(label="Guardar várias de uma vez…", command=self.importar_contas)
         m.add_command(label="Excluir contas…", command=self.excluir_contas)
         m.add_separator()
         self.var_achar = tk.BooleanVar(value=self.cfg.get("achar_campos", True))
@@ -6379,6 +6548,8 @@ class PainelGravacoes:
             row=0, column=0, sticky="ew", padx=(0, 6))
         p.botao(linha2, "🗑 Excluir contas…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
             row=0, column=1, sticky="ew")
+        p.botao(linha2, "📋 Guardar várias de uma vez (colar ou bloco de notas)", self.importar_contas,
+                fonte=p.fonte(-3), pady=4).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
         # Separadas pelo fim do e-mail (gmail.com, outlook.com...): um botão por grupo.
         dominios = {}
