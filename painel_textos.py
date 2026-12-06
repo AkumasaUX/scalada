@@ -1445,9 +1445,11 @@ class Adb:
                 func(*args)
             except AdbErro as e:
                 self.avisar(str(e), erro=True)
+                self.ui.put(("tarefa_falhou", str(e)))
             except Exception as e:  # nunca deixar a thread morrer
                 registrar(f"ERRO no adb ({getattr(func, '__name__', func)})", sys.exc_info())
                 self.avisar(f"Erro inesperado: {e} (detalhes em erros.log)", erro=True)
+                self.ui.put(("tarefa_falhou", str(e)))
 
     def _rodar(self, args, timeout=15):
         flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
@@ -3172,6 +3174,20 @@ class Adb:
         except AdbErro as e:
             self.ui.put(("data", False, str(e)))
 
+    def limpar_fotos_enviadas(self):
+        """Apaga do emulador as fotos que o painel mandou (Pictures/Perfil). Não mexe em outras fotos."""
+        try:
+            self._rodar(["-s", self._serial(), "shell", "rm", "-rf", PASTA_FOTOS_ANDROID])
+            try:
+                self._rodar(["-s", self._serial(), "shell", "content", "delete", "--uri",
+                             "content://media/external/images/media", "--where",
+                             "\"_data LIKE '%/Pictures/Perfil/%'\""])
+            except AdbErro:
+                pass
+            self.ui.put(("status_grav", "Fotos do celular limpas.", "ok"))
+        except AdbErro as e:
+            self.ui.put(("status_grav", f"Não consegui limpar as fotos do celular: {e}", "erro"))
+
     def enviar_foto(self, caminho, prefixo="perfil", avisar=True):
         """Copia a foto para a galeria do emulador (Pictures/Perfil), como a mais nova de todas."""
         serial = self._serial()
@@ -3664,7 +3680,7 @@ class Adb:
             lista = list(candidatos)
         lista = [p for p in lista if p not in excluir]
         if not lista:
-            raise AdbErro(f"Não há proxies HTTP novos para testar (o Android só aceita proxy HTTP).")
+            raise AdbErro("Não há proxies HTTP novos para testar (o Android só aceita proxy HTTP).")
         secrets.SystemRandom().shuffle(lista)
         lista = lista[:max_testes]
         meu_ip_real()  # consulta uma vez antes, sem proxy
@@ -4141,6 +4157,10 @@ class Painel:
                 msg = self.ui.get_nowait()
                 if msg[0] == "status":
                     self.status(msg[1], "erro" if msg[2] else "info")
+                elif msg[0] == "tarefa_falhou":  # a gravação rodando não fica esperando para sempre
+                    ex = self.pg.rotina_exec if self.pg else None
+                    if ex and ex.get("espera") in ("login", "gerenciador", "empresa_form", "toques"):
+                        self.pg.rotina_evento(ex["espera"], False, msg[1].rstrip("."))
                 elif msg[0] == "enviado":
                     self.status(f"Enviado: {msg[1]}", "ok")
                 elif msg[0] == "atalho":
@@ -4215,6 +4235,10 @@ class Painel:
                         self.auto_falhas += 1
                         if self.auto_falhas >= 3:
                             self.parar_curtir_auto(f"Curtir automático desligado: 3 falhas seguidas ({msg[1]})")
+                elif msg[0] == "status_grav":
+                    self.status(msg[1], msg[2])
+                    if self.pg:
+                        self.pg.status(msg[1], msg[2])
                 elif msg[0] == "fotos_geradas" and self.pg:
                     self.pg.fotos_geradas(msg[1], msg[2])
                 elif msg[0] == "foto_enviada":
@@ -4635,7 +4659,6 @@ class Painel:
 
     def menu_resetar(self, widget):
         m = self.novo_menu()
-        dois = " e ".join(nome_app(p) for p in APPS_RESET)
         for p in APPS_RESET:
             m.add_command(label=f"Limpar dados e cache: {nome_app(p)}",
                           command=lambda p=p: self.resetar((p,), False))
@@ -6208,6 +6231,118 @@ class PainelGravacoes:
         self.mudou()
         self.status(f"{nome} apagada.")
 
+    def apagar_varias(self):
+        """Janela para escolher várias gravações (ou todas) e apagar de uma vez. Pode limpar também as fotos
+        que o painel já mandou para a galeria do emulador, que vão se acumulando."""
+        p, t = self.p, self.p.t
+        if self.gravacao:
+            self.status("Termine ou cancele a gravação antes de apagar.", "erro")
+            return
+        try:
+            itens = [(pasta, nome) for pasta, nomes in listar_gravacoes() for nome in nomes]
+        except OSError as e:
+            self.status(f"Não consegui ler as gravações: {e}", "erro")
+            return
+        d = self.dialogo("Apagar gravações")
+        tk.Label(d, text="Clique nas gravações que quer apagar (pode escolher várias)." if itens
+                 else "Não há gravações guardadas.", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=320).pack(fill="x", pady=(2, 8))
+        lb = None
+        if itens:
+            caixa = tk.Frame(d, bg=t["border"])
+            caixa.pack(fill="both", expand=True)
+            lb = tk.Listbox(caixa, selectmode="multiple", font=p.fonte(-3), height=min(12, max(4, len(itens))),
+                            width=42, bg=t["surface"], fg=t["text"], selectbackground=t["accent"],
+                            selectforeground=t["on_accent"], relief="flat", bd=0, highlightthickness=0,
+                            activestyle="none", exportselection=False)
+            barra = tk.Scrollbar(caixa, command=lb.yview)
+            lb.configure(yscrollcommand=barra.set)
+            barra.pack(side="right", fill="y")
+            lb.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+            for pasta, nome in itens:
+                lb.insert("end", f"{pasta} / {nome}")
+        contador = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w")
+        contador.pack(fill="x", pady=(6, 0))
+        rapidos = tk.Frame(d, bg=t["bg"])
+        rapidos.pack(fill="x", pady=(4, 4))
+        fotos = tk.BooleanVar(value=False)
+        tk.Checkbutton(d, text="Limpar também as fotos que o painel mandou para o celular",
+                       variable=fotos, font=p.fonte(-4), bg=t["bg"], fg=t["text"], selectcolor=t["surface"],
+                       activebackground=t["bg"], activeforeground=t["text"], anchor="w", justify="left",
+                       wraplength=320, command=lambda: atualizar()).pack(fill="x", pady=(0, 8))
+        btn_apagar = None
+
+        def escolhidas():
+            return [itens[i] for i in lb.curselection()] if lb else []
+
+        def atualizar(e=None):
+            n = len(escolhidas())
+            contador.configure(text=f"{n} escolhida{'s' if n != 1 else ''}", fg=t["muted"])
+            if btn_apagar:
+                btn_apagar.label.configure(text=f"Apagar {n}" if n else "Apagar")
+
+        if lb:
+            p.botao(rapidos, "Todas", lambda: (lb.selection_set(0, "end"), atualizar()),
+                    fonte=p.fonte(-4), padx=8, pady=2).pack(side="left")
+            p.botao(rapidos, "Nenhuma", lambda: (lb.selection_clear(0, "end"), atualizar()),
+                    fonte=p.fonte(-4), padx=8, pady=2).pack(side="left", padx=(6, 0))
+            lb.bind("<<ListboxSelect>>", atualizar)
+
+        def apagar():
+            lista = escolhidas()
+            if not lista and not fotos.get():
+                contador.configure(text="Escolha pelo menos uma gravação.", fg=t["erro"])
+                return
+            n = len(lista)
+            linhas = [f"{pa} / {no}" for pa, no in lista[:8]] + ([f"… e mais {n - 8}"] if n > 8 else [])
+            pergunta = (f"Apagar {n} gravaç{'ões' if n != 1 else 'ão'}?\n\n" + "\n".join(linhas) if n else "")
+            if fotos.get():
+                pergunta += ("\n\n" if n else "") + "Apagar as fotos que o painel mandou para o celular " \
+                            "(pasta Perfil da galeria)?"
+            if not messagebox.askyesno("Apagar", pergunta + "\n\nNão dá para desfazer.", parent=d):
+                return
+            falhas = 0
+            for pasta, nome in lista:
+                try:
+                    os.remove(arquivo_gravacao(pasta, nome))
+                except OSError:
+                    falhas += 1
+                    continue
+                if self.cfg.get("gravacao_ativa") == [pasta, nome]:
+                    self.cfg["gravacao_ativa"] = None
+                if self.rotina_exec and self.rotina_exec.get("nome") == nome:
+                    self.parar_rotina(manter_status=True)
+            for pasta in {pa for pa, _ in lista}:  # pasta que ficou vazia some (menos a Geral)
+                caminho = os.path.join(DIR_GRAV, pasta)
+                try:
+                    if pasta != PASTA_PADRAO and not os.listdir(caminho):
+                        os.rmdir(caminho)
+                        if self.pasta_sel == pasta:
+                            self.pasta_sel = PASTA_PADRAO
+                except OSError:
+                    pass
+            if fotos.get():
+                threading.Thread(target=self.p.adb.limpar_fotos_enviadas, daemon=True).start()
+            self.p.salvar()
+            d.destroy()
+            self.mudou()
+            msg = f"{n - falhas} gravaç{'ões apagadas' if n - falhas != 1 else 'ão apagada'}." if n else ""
+            if fotos.get():
+                msg += (" " if msg else "") + "Limpando as fotos do celular…"
+            if falhas:
+                msg += f" {falhas} não deu para apagar (feche o que estiver usando)."
+            self.status(msg, "erro" if falhas else "ok")
+
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        btn_apagar = p.botao(linha, "Apagar", apagar, "primario", fonte=p.fonte(0, "bold"), pady=8)
+        btn_apagar.pack(side="left", fill="x", expand=True)
+        atualizar()
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        (lb or d).focus_set()
+
     def exportar(self, pasta, nome):
         caminho = filedialog.asksaveasfilename(
             parent=self.win, title="Exportar gravação", initialfile=nome + ".json", defaultextension=".json",
@@ -6950,8 +7085,13 @@ class PainelGravacoes:
             elif isinstance(espera, str):
                 ex["espera"] = espera
             else:
-                self.win.after(int(espera * 1000), self.rotina_proximo)
+                self.win.after(int(espera * 1000), lambda: self.rotina_continuar(ex))
         self.atualizar_faixa_rotina()
+
+    def rotina_continuar(self, ex):
+        """Passo agendado: só segue se ainda é a mesma gravação (não foi parada nem trocada por outra)."""
+        if self.rotina_exec is ex:
+            self.rotina_proximo()
 
     def fazer(self, acao, _lbl=None, **dados):
         """Botão de qualquer aba que faz algo no emulador: faz e, se estiver gravando, anota na gravação."""
@@ -7056,7 +7196,7 @@ class PainelGravacoes:
             return
         ex["espera"] = None
         if ok:
-            self.win.after(3000, self.rotina_proximo)
+            self.win.after(3000, lambda: self.rotina_continuar(ex))
         else:
             tipo_parte, passo = ex["partes"][ex["i"] - 1]
             nome = "toques" if tipo_parte == "toques" else NOMES_ACAO[passo["acao"]]
@@ -8692,6 +8832,7 @@ class PainelGravacoes:
         m.add_command(label="Nova pasta…", command=self.nova_pasta)
         m.add_command(label="Importar gravações…", command=self.importar)
         m.add_command(label="Abrir a pasta das gravações", command=self.abrir_pasta)
+        m.add_command(label="Apagar gravações…", command=self.apagar_varias)
         m.add_separator()
         m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
@@ -8941,6 +9082,8 @@ class PainelGravacoes:
                                                           padx=(0, 6))
             p.botao(acoes, "+ Pasta", self.nova_pasta, fonte=p.fonte(-1), pady=8).grid(
                 row=0, column=2, sticky="ew")
+            p.botao(acoes, "🗑 Apagar gravações…", self.apagar_varias, fonte=p.fonte(-3), pady=4).grid(
+                row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         chave = self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO)
         curto = {"igual": "igual à gravação", "2x": "2× mais rápido", "rapido": "rápido"}.get(chave, chave)
         espera = p.botao(acoes, f"Velocidade do replay: {curto}  ▾",
