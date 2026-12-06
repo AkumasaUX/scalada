@@ -175,6 +175,13 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     vale se o Gerenciador pedir código.
     Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
     no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
+  - **🎬 Rotinas (gravar os botões do painel):** em **Gravar rotina**, clique nos botões na ordem que quiser
+    (▶ Pelo app ou Pelo Chrome numa conta, Colar e-mail/senha, ⇄ Conectar ao Gerenciador na aba Empresa).
+    Cada botão faz o que faz normalmente e entra na rotina; **Concluir** dá o nome. A rotina vira um botão
+    **⚡** em cada conta (até 3): ele faz os mesmos passos com **aquela** conta, esperando cada um terminar
+    (o login entrar no app, o Gerenciador chegar aos formulários). Se um passo falhar, para e diz onde.
+    Diferente das gravações de toques, não grava posição na tela: serve para qualquer conta. Ficam em
+    `rotinas` no `textos.json`; para apagar: ⋯ → Apagar rotina.
   - **📋 Guardar várias de uma vez:** cola uma lista (ou abre um bloco de notas .txt) com uma conta por
     linha: `email senha`, `email|senha`, `email:senha`, ou "E-mail: …" com "Senha: …" na linha de baixo.
     Links são ignorados. Mostra quantas achou antes de guardar; e-mail que já existe só tem a senha
