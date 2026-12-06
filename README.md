@@ -65,6 +65,13 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     quiser, continue gravando o que vem depois do texto (ex.: tocar em Enviar) e clique em **Concluir**.
     Dê um nome e escolha a pasta. **Desfazer** apaga o último passo; "● Gravando · cancelar" desiste.
     Sem "Texto aqui", o texto entra depois do último toque (um toque só = marcar a caixa).
+  - **Botões do painel na mesma gravação:** durante o **● Gravar nova** dá para ir às abas Contas e Empresa e
+    clicar em **▶ Pelo app**, **Pelo Chrome**, **Colar e-mail/senha** e **⇄ Conectar ao Gerenciador**: cada
+    botão faz o que faz e entra na gravação, junto com os toques no emulador (faixa vermelha "● Gravando"
+    com Concluir/Cancelar). Uma gravação com login vira um botão **⚡ nome** em cada conta (até 3): faz tudo
+    com **aquela** conta, esperando cada passo terminar (o login entrar, o Gerenciador chegar aos
+    formulários) e para com aviso se um falhar. O ▶ dela pergunta a conta. Ela não fica "em uso" antes das
+    mensagens. Rotinas da versão anterior viram gravações na pasta Rotinas.
   - **Pastas:** **+ Pasta** cria uma; clicar no nome abre ou fecha. Botão direito numa pasta: gravar nova
     nela, renomear, apagar. Botão direito numa gravação: usar, replay, testar até a caixa, renomear, mover
     para outra pasta, duplicar, exportar cópia, apagar. Em **⋯**: importar gravações (`.json`), abrir a
@@ -175,13 +182,6 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     vale se o Gerenciador pedir código.
     Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
     no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
-  - **🎬 Rotinas (gravar os botões do painel):** em **Gravar rotina**, clique nos botões na ordem que quiser
-    (▶ Pelo app ou Pelo Chrome numa conta, Colar e-mail/senha, ⇄ Conectar ao Gerenciador na aba Empresa).
-    Cada botão faz o que faz normalmente e entra na rotina; **Concluir** dá o nome. A rotina vira um botão
-    **⚡** em cada conta (até 3): ele faz os mesmos passos com **aquela** conta, esperando cada um terminar
-    (o login entrar no app, o Gerenciador chegar aos formulários). Se um passo falhar, para e diz onde.
-    Diferente das gravações de toques, não grava posição na tela: serve para qualquer conta. Ficam em
-    `rotinas` no `textos.json`; para apagar: ⋯ → Apagar rotina.
   - **📋 Guardar várias de uma vez:** cola uma lista (ou abre um bloco de notas .txt) com uma conta por
     linha: `email senha`, `email|senha`, `email:senha`, ou "E-mail: …" com "Senha: …" na linha de baixo.
     Links são ignorados. Mostra quantas achou antes de guardar; e-mail que já existe só tem a senha
