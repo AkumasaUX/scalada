@@ -92,6 +92,12 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     Gerenciador…) sempre esperam terminar antes do próximo passo.
   - As gravações ficam em `gravacoes/<pasta>/<nome>.json`, ao lado do painel: dá para copiar a pasta para
     outro PC. A gravação única da versão anterior vira `gravacoes/Geral/Gravação 1`.
+  - **▶▶ Fazer a gravação em todas as contas** (aba Contas, ou no ▶ de uma gravação com botões → "Fazer em
+    todas as contas, uma por vez"): grave uma vez com uma conta (▶ Pelo app → … → ⇄ Gerenciador → toques
+    até o pixel) e o painel repete com cada conta guardada, uma depois da outra. Já vêm marcadas as que ainda
+    não fizeram; cada conta que termina ganha **✓ feita** (no botão ⚡ e na lista). Se uma der problema
+    (verificação em branco, código que não veio, passo que demora demais), pula para a próxima e no fim diz
+    quais deram problema. **■ Parar** para tudo. Contas sem senha guardada ficam de fora.
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A caixinha **Limpar também as fotos que o
     painel mandou para o celular** apaga a pasta `Pictures/Perfil` do emulador (as fotos de perfil e do CNPJ
