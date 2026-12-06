@@ -147,7 +147,7 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   desliga sozinho. Também há "colar o e-mail da última
   conta", que começa sem tecla. Para trocar: ⋯ → **Teclas de atalho** (nas abas E-mails, Senhas, Contas
   e Bio). Essas teclas também colam direto, sem a gravação em uso.
-- **♻ Limpar / reinstalar TikTok** (botão acima de Colar/Enter): menu com *Limpar dados e cache* (`pm clear`: a conta sai) e *Desinstalar e reinstalar* (limpa, desinstala e instala de novo), para o TikTok Studio, o TikTok ou os dois. Sempre pergunta antes. O instalador é procurado na pasta `apps` ao lado do painel e depois em Downloads: o `.apk`/`.xapk` mais novo com "studio" ou "creator" no nome é o Studio; com "tiktok" é o TikTok. De um `.xapk`, instala só as partes do processador, da tela e dos idiomas (português, inglês e o do emulador). Se faltar o instalador, não desinstala nada. Desliga o curtir automático antes de começar.
+- **♻ Limpar / reinstalar TikTok** (botão acima de Colar/Enter): menu com *Limpar dados e cache* (`pm clear`: a conta sai) e *Desinstalar e reinstalar*, para o TikTok Studio, o TikTok ou os dois. Sempre pergunta antes. A reinstalação é toda automática: desinstala, confere o espaço (com menos de 1,5 GB livre reinicia o Android do emulador, o que apaga os restos de instalações que falharam), instala a versão mais nova **pela Play Store** (se ela pedir espaço, reinicia e tenta de novo) e no fim abre o TikTok na tela de login. Sem conta na Play Store, usa o instalador. O instalador é procurado na pasta `apps` ao lado do painel e depois em Downloads: o `.apk`/`.xapk` mais novo com "studio" ou "creator" no nome é o Studio; com "tiktok" é o TikTok. De um `.xapk`, instala só as partes do processador, da tela e dos idiomas (português, inglês e o do emulador). Se faltar o instalador, não desinstala nada. Desliga o curtir automático antes de começar.
 - **Registro de erros:** o painel escreve em `erros.log`, ao lado dele:
   - quando abre e quando fecha normalmente;
   - quando a janela do emulador some ou aparece;
@@ -162,6 +162,30 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - **▶ Entrar no TikTok** (em cada conta): abre o TikTok e faz o login sozinho (Add another account → Use
     phone / email / username → Email / Username → e-mail → Continue → senha → Log in). Senhas com símbolos
     funcionam. Se o TikTok já estiver com uma conta entrada, avisa para sair dela antes.
+    Conta que já existe cai na verificação de "login suspeito", e no emulador essa página do app fica
+    branca. Cada conta tem dois botões, que não se misturam: **▶ Pelo app** (só o app; se cair na verificação
+    branca, para e avisa) e **Pelo Chrome**, que entra **primeiro pelo site** (tiktok.com no Chrome do emulador, onde a
+    verificação abre): sai da conta que estiver no site, põe e-mail e senha e, quando pedir o código do
+    e-mail, abre uma **caixinha no painel** (já vem com o que estiver copiado; Enter envia). Depois abre o
+    app e entra sozinho (se o app pedir código, a caixinha aparece de novo). Quebra-cabeça, se houver, é
+    feito no Chrome. Um login por vez (o painel recusa outro enquanto um está rodando).
+    **Código automático:** se o e-mail da conta estiver na Caixa de Recebimento (aba E-mails, ex.:
+    @scalefleet.com.br), o painel procura o código sozinho a cada 5 s, digita e fecha a caixinha. Só conta
+    e-mail que chegou depois de começar o login. Outros e-mails (Hotmail, Gmail) usam a caixinha. O mesmo
+    vale se o Gerenciador pedir código.
+    Conta com **e-mail descartável** (maildrop, temp-mail, yopmail, mailinator…) mostra um aviso vermelho
+    no cartão: o TikTok sempre pede essa verificação para elas. Crie as contas com Gmail ou Hotmail.
+  - **🎬 Rotinas (gravar os botões do painel):** em **Gravar rotina**, clique nos botões na ordem que quiser
+    (▶ Pelo app ou Pelo Chrome numa conta, Colar e-mail/senha, ⇄ Conectar ao Gerenciador na aba Empresa).
+    Cada botão faz o que faz normalmente e entra na rotina; **Concluir** dá o nome. A rotina vira um botão
+    **⚡** em cada conta (até 3): ele faz os mesmos passos com **aquela** conta, esperando cada um terminar
+    (o login entrar no app, o Gerenciador chegar aos formulários). Se um passo falhar, para e diz onde.
+    Diferente das gravações de toques, não grava posição na tela: serve para qualquer conta. Ficam em
+    `rotinas` no `textos.json`; para apagar: ⋯ → Apagar rotina.
+  - **📋 Guardar várias de uma vez:** cola uma lista (ou abre um bloco de notas .txt) com uma conta por
+    linha: `email senha`, `email|senha`, `email:senha`, ou "E-mail: …" com "Senha: …" na linha de baixo.
+    Links são ignorados. Mostra quantas achou antes de guardar; e-mail que já existe só tem a senha
+    atualizada. Cada conta vira um cartão com ▶ Pelo app e Pelo Chrome.
   - **Grupos por e-mail:** com contas de finais diferentes, aparecem botões **Todas**, **gmail.com**,
     **outlook.com**… que mostram só as contas daquele final (`contas_dominio` no `textos.json`).
 - **Aba Empresa:** **+ Imagem do CNPJ** recebe o comprovante (PNG ou JPG, salvo em PNG na pasta `empresa`).
@@ -170,6 +194,22 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   **✎ Preencher sozinho** lê a tela do formulário do TikTok, reconhece os campos pelo nome (inglês e
   português), preenche só os vazios e rola a tela; não toca em Enviar. **Mandar a imagem para a galeria**
   põe o PNG no emulador para anexar. Fica em `empresas` no `textos.json` (não vai na entrega).
+- **⇄ Conectar ao Gerenciador (aba Empresa):** liga o Promover ao Gerenciador de Anúncios, só para conta
+  em real (BRL); conta em euro fica de lado. Começa no Promover (ou no TikTok Studio) e segue as telas
+  sozinho: aba **Meu** → *Tenha mais vantagens com o Ads Manager* → marca os termos → **Vamos começar** →
+  *TikTok For Business deseja acessar sua conta* → **Continuar**. No site `ads.tiktok.com` preenche o
+  formulário da empresa (Business Name = razão social, telefone com BR +55, termos comerciais) e o do
+  imposto (CNPJ, estado, endereço, CEP). Nos dois ele **para**: quem confere escolhe o Industry e toca em
+  Continue / Confirm (o CNPJ não muda depois de enviado). Clicar de novo continua de onde parou. O
+  `input text` não digita acento: com o modo Digitar (ADBKeyBoard) ligado, o nome vai com acento.
+  Pode começar de qualquer aba do TikTok: vai sozinho em Perfil → ☰ → TikTok Studio → Promover, em
+  português ou inglês. Botões que o app desenha sem nome (o Promover do Studio, as páginas do Promover) são
+  achados pelo leitor de texto do Windows na imagem da tela. Fecha a janelinha "Welcome to Promote", toca
+  em Retry se a página der erro, e avisa quando o TikTok diz que o Promover está indisponível ou quando a
+  conta não mostra o aviso do Ads Manager (costuma aparecer só em conta profissional).
+  A imagem do CNPJ guardada na aba Empresa vai sozinha para a galeria do emulador (como `cnpj_...`, a mais
+  nova). Se um dos formulários tiver botão de enviar documento (Upload / Carregar), o painel toca nele e
+  escolhe essa imagem, pelo seletor de fotos ou pela lista de arquivos.
 - **Data de nascimento (TikTok):** a roleta do TikTok não tem texto na tela ("Month/Day/Year picker"). O
   painel mexe o ano uma linha (o campo de cima passa a mostrar a data das roletas), calcula as linhas de
   mês, dia e ano, gira tudo seguido e confere no fim; se errar, volta ao jeito lento que confere cada arrasto.
