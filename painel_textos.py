@@ -1269,7 +1269,9 @@ def internet_no_pc(timeout=6):
 # Ajustes do config.ini do aparelho virtual (o painel aplica antes de ligar, se "emulador_leve").
 # A resolução fica como está: as gravações guardam toques em pixels da tela.
 CONFIG_LEVE = {
-    "hw.camera.back": "none", "hw.camera.front": "none",   # a cena 3D da câmera pesa
+    # Câmera simulada (leve). Sem câmera nenhuma ("none") a verificação de segurança do TikTok, que procura a
+    # câmera, pode ficar em branco. A "virtualscene" (cena 3D) é a que pesava.
+    "hw.camera.back": "emulated", "hw.camera.front": "emulated",
     "hw.audioInput": "no", "hw.gps": "no", "hw.gyroscope": "no",
     "hw.sensors.light": "no", "hw.sensors.magnetic_field": "no", "hw.sensors.pressure": "no",
     "hw.sensors.proximity": "no",
