@@ -751,10 +751,18 @@ def expandir(texto):
     return texto
 
 
+# Botões do painel que entram numa gravação (além dos toques no emulador).
+NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo Chrome", "colar_email": "Colar e-mail",
+              "colar_senha": "Colar senha", "gerenciador": "⇄ Gerenciador"}
+ACOES_DA_CONTA = ("entrar_app", "entrar_chrome", "colar_email", "colar_senha")  # precisam de uma conta
+
+
 def passo_valido(p):
     if not isinstance(p, dict):
         return False
     if p.get("texto") is True:
+        return True
+    if p.get("acao") in NOMES_ACAO:
         return True
     if isinstance(p.get("tecla"), int):
         return True
@@ -774,6 +782,8 @@ def descrever_passos(passos):
     for p in passos:
         if p.get("texto"):
             partes.append("TEXTO")
+        elif "acao" in p:
+            partes.append(NOMES_ACAO[p["acao"]])
         elif "tecla" in p:
             partes.append(nomes.get(p["tecla"], "Tecla"))
         else:
@@ -816,7 +826,7 @@ def ler_gravacao(caminho):
         dados = json.load(f)
     passos = dados.get("passos") if isinstance(dados, dict) else dados
     if not (isinstance(passos, list) and all(passo_valido(p) for p in passos)
-            and any("x" in p or "tecla" in p for p in passos)):
+            and any("x" in p or "tecla" in p or "acao" in p for p in passos)):
         raise ValueError("não é uma gravação de passos")
     if not any(p.get("texto") for p in passos):
         passos.append({"texto": True})
@@ -1480,6 +1490,7 @@ class Adb:
         self.parar.wait(min(max(ms, minimo), max(ESPERA_MAX_MS, minimo)) / 1000)  # acorda se pedir para parar
 
     def _executar(self, passos, esperar_primeiro):
+        passos = [p for p in passos if "acao" not in p]  # botões do painel: quem faz é o painel
         for n, passo in enumerate(passos):
             if n or esperar_primeiro:
                 self._esperar(passo)
@@ -5696,8 +5707,15 @@ class PainelGravacoes:
         self.contas_abertas = set()   # contas de e-mail com as mensagens à mostra
         self.mostrar_ocultos = False  # aba E-mails: mostra as contas escondidas
         self.senhas_visiveis = set()  # aba Contas: índices com a senha à mostra
-        self.rotina_gravando = None   # lista de botões clicados enquanto grava uma rotina
-        self.rotina_exec = None       # rotina rodando: {"r", "i", "conta", "espera"}
+        self.rotina_exec = None       # gravação com botões do painel rodando: {"nome", "partes", "i", "conta", "espera"}
+        for r in painel.cfg.pop("rotinas", None) or []:  # rotinas da versão anterior viram gravações
+            try:
+                nome = nome_seguro(r.get("nome")) or "Rotina"
+                if not os.path.exists(arquivo_gravacao("Rotinas", nome)):
+                    escrever_passos(arquivo_gravacao("Rotinas", nome),
+                                    [x for x in r.get("passos") or [] if passo_valido(x)])
+            except (OSError, TypeError, AttributeError):
+                pass
         self.miniaturas = {}          # aba Fotos: caminho -> (data do arquivo, PhotoImage)
         self.gerando_fotos = False
         self.construido_em = 0.0
@@ -5753,6 +5771,8 @@ class PainelGravacoes:
             self.parar_gravacao()
             self.construir()
             self.status(msg[1], "erro")
+        elif tipo == "replay_fim" and self.rotina_exec and self.rotina_exec.get("espera") == "toques":
+            self.rotina_evento("toques", not msg[1], "replay interrompido")
         elif tipo == "replay_fim":
             nome = self.repetindo[1] if self.repetindo else ""
             self.repetindo = None
@@ -5791,9 +5811,13 @@ class PainelGravacoes:
         if self.gravacao:
             self.status("Termine a gravação antes do replay.", "erro")
             return
+        if self.rotina_exec:
+            return self.parar_rotina()
         passos = self.ler(pasta, nome)
         if not passos:
             return
+        if any("acao" in p for p in passos):
+            return self.escolher_conta_para(pasta, nome, passos)
         self.repetindo = [pasta, nome]
         self.construir()
         self.status(f"Replay de {nome}: {descrever_passos(passos)} (sem enviar texto)…")
@@ -5837,11 +5861,11 @@ class PainelGravacoes:
         if not g.pronto:
             self.status("Preparando… espere aparecer \"Gravando\".")
         elif not g.passos:
-            self.status("Gravando. Faça no emulador o caminho até a caixa de texto do jogo "
-                        "(toques e o botão Voltar). Depois clique em \"Texto aqui\".")
+            self.status("Gravando. Grava os toques no emulador e também os botões do painel (▶ Pelo app, "
+                        "Pelo Chrome, ⇄ Gerenciador…): pode trocar de aba. No fim, clique em Concluir.")
         else:
-            dica = ("Continue (ex.: botão Enviar) ou clique em Concluir." if any(p.get("texto") for p in g.passos)
-                    else "Na caixa de texto, clique em \"Texto aqui\".")
+            dica = ("Continue ou clique em Concluir." if any(p.get("texto") or "acao" in p for p in g.passos)
+                    else "Na caixa de texto, clique em \"Texto aqui\" (ou continue e clique em Concluir).")
             self.status(f"{descrever_passos(g.passos)}\n{dica}")
 
     def gravou(self, passo, t):
@@ -5878,10 +5902,12 @@ class PainelGravacoes:
         if not g:
             return
         passos = list(g.passos)
-        if not any("x" in p or "tecla" in p for p in passos):
-            self.status("Nenhum toque gravado ainda. Toque na tela do emulador ou cancele.", "erro")
+        if not any("x" in p or "tecla" in p or "acao" in p for p in passos):
+            self.status("Nada gravado ainda. Toque no emulador ou clique num botão do painel, ou cancele.",
+                        "erro")
             return
-        if not any(p.get("texto") for p in passos):
+        com_conta = any(p.get("acao") in ACOES_DA_CONTA for p in passos)
+        if not any(p.get("texto") for p in passos) and not any("acao" in p for p in passos):
             passos.append({"texto": True})  # sem marcar: o texto entra depois do último toque
         self.parar_gravacao()
         self.construir()
@@ -5897,6 +5923,11 @@ class PainelGravacoes:
                 return f"Já existe \"{nome}\" na pasta {pasta}. Escolha outro nome."
             escrever_passos(arquivo_gravacao(pasta, nome), passos)
             self.pasta_sel = pasta
+            if com_conta:  # faz login etc.: não roda antes de cada mensagem; vira ⚡ em cada conta
+                self.p.salvar()
+                self.mudou()
+                return self.status(f"{nome} salva: {descrever_passos(passos)}. Em cada conta (aba Contas) "
+                                   f"aparece o botão ⚡ {nome}, que faz tudo com aquela conta.", "ok")
             self.cfg["gravacao_ativa"] = [pasta, nome]
             self.p.salvar()
             self.mudou()
@@ -6079,8 +6110,8 @@ class PainelGravacoes:
     # --- aba de e-mails
 
     def mudar_aba(self, aba):
-        if self.gravacao and aba != "gravacoes":
-            self.status("Termine ou cancele a gravação antes de trocar de aba.", "erro")
+        if self.gravacao and aba not in ("gravacoes", "contas", "empresa"):
+            self.status("Durante a gravação, use as abas Gravações, Contas e Empresa.", "erro")
             return
         if aba != self.cfg.get("aba_direita"):  # dica da aba nova no rodapé
             self.status_txt, self.status_tipo = DICAS_ABA[aba], "info"
@@ -6691,99 +6722,105 @@ class PainelGravacoes:
         self.colar(c[chave], c["email"] if chave == "email" else "senha")
         self.rotina_anotar("colar_" + chave)
 
-    # --- rotinas: grava os BOTÕES do painel (não os toques) e repete com qualquer conta
+    # --- gravações com botões do painel: o ● Gravar nova também anota os botões clicados (login, Gerenciador)
 
-    NOMES_ROTINA = {"entrar_app": "Entrar pelo app", "entrar_chrome": "Entrar pelo Chrome",
-                    "colar_email": "Colar e-mail", "colar_senha": "Colar senha",
-                    "gerenciador": "Conectar ao Gerenciador"}
+    NOMES_ROTINA = NOMES_ACAO
 
     def rotina_anotar(self, acao, **extra):
-        if self.rotina_gravando is None or self.rotina_exec:
-            return
-        self.rotina_gravando.append({"acao": acao, **extra})
-        self.atualizar_faixa_rotina()
+        if self.gravacao and not self.rotina_exec:
+            self.gravou({"acao": acao, **extra}, time.monotonic())
+            self.atualizar_faixa_rotina()
 
-    def gravar_rotina(self):
-        if self.rotina_exec:
-            return self.status("Espere a rotina terminar (ou pare) antes de gravar outra.", "erro")
-        self.rotina_gravando = []
-        self.cfg["aba_direita"] = "contas"
-        self.construir()
-        self.status("Gravando rotina: clique nos botões do painel na ordem (ex.: ▶ Pelo app numa conta, "
-                    "depois ⇄ Conectar ao Gerenciador na aba Empresa). No fim, clique em Concluir.", "ok")
+    def gravacoes_com_conta(self):
+        """[(pasta, nome)] das gravações que fazem login etc.: viram botões ⚡ em cada conta."""
+        achadas = []
+        for pasta, nomes in listar_gravacoes():
+            for nome in nomes:
+                try:
+                    passos = ler_gravacao(arquivo_gravacao(pasta, nome))["passos"]
+                except (OSError, ValueError):
+                    continue
+                if any(x.get("acao") in ACOES_DA_CONTA for x in passos):
+                    achadas.append((pasta, nome))
+        return achadas
 
-    def cancelar_rotina(self):
-        self.rotina_gravando = None
-        self.construir()
-        self.status("Gravação da rotina cancelada.")
+    def escolher_conta_para(self, pasta, nome, passos):
+        if not any(x.get("acao") in ACOES_DA_CONTA for x in passos):
+            return self.rodar_gravacao(pasta, nome, None)  # só Gerenciador/toques: não precisa de conta
+        contas = self.cfg.get("contas") or []
+        if not contas:
+            return self.status("Guarde uma conta na aba Contas antes.", "erro")
+        m = self.p.novo_menu()
+        m.add_command(label=f"Fazer \"{nome}\" com qual conta?", state="disabled")
+        for c in contas:
+            m.add_command(label=c["email"], command=lambda c=c: self.rodar_gravacao(pasta, nome, c))
+        m.tk_popup(self.win.winfo_pointerx(), self.win.winfo_pointery())
 
-    def concluir_rotina(self):
-        passos = self.rotina_gravando or []
+    def rodar_gravacao(self, pasta, nome, c):
+        """Faz a gravação passo a passo: os toques pelo adb, os botões do painel com a conta `c`,
+        esperando cada um terminar (o login entrar, o Gerenciador chegar aos formulários)."""
+        if self.rotina_exec or self.repetindo:
+            return self.status("Já tem uma gravação rodando. Espere ou clique em ■ Parar.", "erro")
+        if self.gravacao:
+            return self.status("Conclua ou cancele a gravação antes.", "erro")
+        passos = self.ler(pasta, nome)
         if not passos:
-            return self.status("Clique em pelo menos um botão (ex.: ▶ Pelo app) antes de concluir.", "erro")
-        from tkinter import simpledialog
-        sugestao = " + ".join(self.NOMES_ROTINA[x["acao"]].split(" ")[-1] for x in passos)
-        nome = simpledialog.askstring("Nome da rotina", "Nome do botão (aparece em cada conta):",
-                                      initialvalue=sugestao[:30], parent=self.win)
-        if not nome or not nome.strip():
             return
-        rotinas = self.cfg.setdefault("rotinas", [])
-        rotinas[:] = [r for r in rotinas if r.get("nome") != nome.strip()]
-        rotinas.insert(0, {"nome": nome.strip(), "passos": passos})
-        self.rotina_gravando = None
-        self.cfg["aba_direita"] = "contas"
-        self.p.salvar()
-        self.construir()
-        self.status(f"Rotina \"{nome.strip()}\" guardada: aparece como botão ⚡ em cada conta.", "ok")
-
-    def apagar_rotina(self, k):
-        r = self.cfg.get("rotinas", [])[k]
-        if messagebox.askyesno("Apagar rotina", f"Apagar a rotina \"{r['nome']}\"?", parent=self.win):
-            del self.cfg["rotinas"][k]
-            self.p.salvar()
-            self.construir()
-
-    def rodar_rotina(self, k, c):
-        if self.rotina_exec:
-            return self.status("Já tem uma rotina rodando. Espere ou clique em Parar.", "erro")
-        if self.rotina_gravando is not None:
-            return self.status("Conclua ou cancele a gravação da rotina antes.", "erro")
-        r = self.cfg["rotinas"][k]
-        self.rotina_exec = {"r": r, "i": 0, "conta": c, "espera": None}
+        partes = []  # ("toques", [passos]) ou ("acao", passo)
+        for x in passos:
+            if x.get("texto"):
+                continue
+            if "acao" in x:
+                partes.append(("acao", x))
+            elif partes and partes[-1][0] == "toques":
+                partes[-1][1].append(x)
+            else:
+                partes.append(("toques", [x]))
+        self.rotina_exec = {"nome": nome, "partes": partes, "i": 0, "conta": c, "espera": None}
         self.rotina_proximo()
 
     def rotina_proximo(self):
         ex = self.rotina_exec
         if not ex:
             return
-        passos, c = ex["r"]["passos"], ex["conta"]
-        if ex["i"] >= len(passos):
+        c = ex["conta"]
+        if ex["i"] >= len(ex["partes"]):
             self.rotina_exec = None
             self.atualizar_faixa_rotina()
-            return self.status(f"Rotina \"{ex['r']['nome']}\" terminou com {c['email']}.", "ok")
-        passo = passos[ex["i"]]
+            return self.status(f"\"{ex['nome']}\" terminou" + (f" com {c['email']}." if c else "."), "ok")
+        tipo, passo = ex["partes"][ex["i"]]
         ex["i"] += 1
         ex["espera"] = None
-        acao = passo["acao"]
-        if acao in ("entrar_app", "entrar_chrome"):
-            ex["espera"] = "login"
-            if not (self.entrar_pelo_app if acao == "entrar_app" else self.entrar_pelo_chrome)(c):
-                return self.parar_rotina(manter_status=True)
-        elif acao in ("colar_email", "colar_senha"):
-            self.colar_da_conta(c, acao[6:])
-            self.win.after(4000, self.rotina_proximo)
-        elif acao == "gerenciador":
-            empresas = self.cfg.get("empresas") or []
-            if not empresas:
-                self.parar_rotina()
-                return self.status("A rotina precisa de uma empresa na aba Empresa (imagem do CNPJ).", "erro")
-            i = next((n for n, e in enumerate(empresas) if passo.get("cnpj") and e.get("cnpj") == passo["cnpj"]), 0)
-            ex["espera"] = "gerenciador"
-            self.conectar_gerenciador(i)
+        if tipo == "toques":
+            ex["espera"] = "toques"
+            self.p.adb.agendar(self.p.adb.repetir_passos, passo)
+        else:
+            acao = passo["acao"]
+            if acao in ACOES_DA_CONTA and not c:
+                self.rotina_exec = None
+                self.atualizar_faixa_rotina()
+                return self.status("Esta gravação precisa de uma conta: use o botão ⚡ na conta.", "erro")
+            if acao in ("entrar_app", "entrar_chrome"):
+                ex["espera"] = "login"
+                if not (self.entrar_pelo_app if acao == "entrar_app" else self.entrar_pelo_chrome)(c):
+                    return self.parar_rotina(manter_status=True)
+            elif acao in ("colar_email", "colar_senha"):
+                self.colar_da_conta(c, acao[6:])
+                self.win.after(4000, self.rotina_proximo)
+            elif acao == "gerenciador":
+                empresas = self.cfg.get("empresas") or []
+                if not empresas:
+                    self.parar_rotina(manter_status=True)
+                    return self.status("A gravação precisa de uma empresa na aba Empresa (imagem do CNPJ).",
+                                       "erro")
+                i = next((n for n, e in enumerate(empresas)
+                          if passo.get("cnpj") and e.get("cnpj") == passo["cnpj"]), 0)
+                ex["espera"] = "gerenciador"
+                self.conectar_gerenciador(i)
         self.atualizar_faixa_rotina()
 
     def rotina_evento(self, tipo, ok, detalhe=""):
-        """Chamado quando um login ou o Gerenciador termina: segue para o próximo passo ou para."""
+        """Um login, o Gerenciador ou os toques terminaram: segue para o próximo passo ou para."""
         ex = self.rotina_exec
         if not ex or ex.get("espera") != tipo:
             return
@@ -6791,21 +6828,23 @@ class PainelGravacoes:
         if ok:
             self.win.after(3000, self.rotina_proximo)
         else:
-            nome = self.NOMES_ROTINA[ex["r"]["passos"][ex["i"] - 1]["acao"]]
+            tipo_parte, passo = ex["partes"][ex["i"] - 1]
+            nome = "toques" if tipo_parte == "toques" else NOMES_ACAO[passo["acao"]]
             self.rotina_exec = None
             self.atualizar_faixa_rotina()
-            self.status(f"A rotina parou em \"{nome}\": {detalhe}.", "erro")
+            self.status(f"\"{ex['nome']}\" parou em {nome}: {detalhe}.", "erro")
 
     def parar_rotina(self, manter_status=False):
         self.rotina_exec = None
+        self.p.adb.parar.set()
         self.atualizar_faixa_rotina()
         if not manter_status:
-            self.status("Rotina parada. O que já estava rodando no emulador termina sozinho.")
+            self.status("Parado. O que já estava rodando no emulador termina sozinho.")
 
     def faixa_rotina(self):
-        """Faixa no topo das abas Contas e Empresa enquanto grava ou roda uma rotina."""
+        """Faixa no topo das abas Contas e Empresa enquanto grava ou roda uma gravação com botões."""
         self.lbl_rotina = None
-        if self.rotina_gravando is None and not self.rotina_exec:
+        if not self.gravacao and not self.rotina_exec:
             return
         p, t, w = self.p, self.p.t, self.win
         faixa = tk.Frame(w, bg=t["surface"], highlightthickness=1, highlightbackground=t["erro"], padx=8, pady=6)
@@ -6816,33 +6855,33 @@ class PainelGravacoes:
         botoes = tk.Frame(faixa, bg=t["surface"])
         botoes.pack(fill="x", pady=(6, 0))
         if self.rotina_exec:
-            p.botao(botoes, "■ Parar rotina", self.parar_rotina, fonte=p.fonte(-4), pady=3).pack(fill="x")
+            p.botao(botoes, "■ Parar", self.parar_rotina, fonte=p.fonte(-4), pady=3).pack(fill="x")
         else:
             botoes.columnconfigure((0, 1), weight=1, uniform="r")
-            p.botao(botoes, "Concluir", self.concluir_rotina, "primario", fonte=p.fonte(-4, "bold"), pady=3).grid(
+            p.botao(botoes, "Concluir", self.concluir, "primario", fonte=p.fonte(-4, "bold"), pady=3).grid(
                 row=0, column=0, sticky="ew", padx=(0, 4))
-            p.botao(botoes, "Cancelar", self.cancelar_rotina, fonte=p.fonte(-4), pady=3).grid(
+            p.botao(botoes, "Cancelar", self.botao_gravar, fonte=p.fonte(-4), pady=3).grid(
                 row=0, column=1, sticky="ew")
         self.atualizar_faixa_rotina()
 
     def atualizar_faixa_rotina(self):
         lbl = getattr(self, "lbl_rotina", None)
-        precisa = self.rotina_gravando is not None or bool(self.rotina_exec)
+        precisa = bool(self.gravacao) or bool(self.rotina_exec)
         if not lbl or not lbl.winfo_exists():
-            if precisa or lbl:
+            if (precisa or lbl) and self.cfg.get("aba_direita") in ("contas", "empresa"):
                 self.construir()
             return
         if not precisa:
             return self.construir()
         if self.rotina_exec:
             ex = self.rotina_exec
-            passos = ex["r"]["passos"]
-            agora = self.NOMES_ROTINA[passos[max(ex["i"] - 1, 0)]["acao"]]
-            texto = (f"▶ Rotina \"{ex['r']['nome']}\" com {ex['conta']['email']}\n"
-                     f"Passo {max(ex['i'], 1)} de {len(passos)}: {agora}")
+            tipo, passo = ex["partes"][max(ex["i"] - 1, 0)]
+            agora = "toques no emulador" if tipo == "toques" else NOMES_ACAO[passo["acao"]]
+            texto = (f"▶ {ex['nome']}" + (f" com {ex['conta']['email']}" if ex["conta"] else "")
+                     + f"\nPasso {max(ex['i'], 1)} de {len(ex['partes'])}: {agora}")
         else:
-            feitos = " → ".join(self.NOMES_ROTINA[x["acao"]] for x in self.rotina_gravando)
-            texto = "● Gravando rotina: " + (feitos or "clique nos botões do painel (▶ Pelo app, ⇄ Gerenciador…)")
+            feitos = descrever_passos(self.gravacao.passos)
+            texto = "● Gravando: " + (feitos or "toques no emulador e botões do painel (▶ Pelo app, ⇄ Gerenciador…)")
         lbl.configure(text=texto)
 
     def cartao_login(self, pai, i, c):
@@ -6891,11 +6930,11 @@ class PainelGravacoes:
                                                                  pady=(4, 0))
         p.botao(botoes, "Pelo Chrome", lambda: self.entrar_pelo_chrome(c), "neutro",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=1, sticky="ew", pady=(4, 0))
-        if self.rotina_gravando is None:  # um botão ⚡ por rotina guardada: faz tudo com esta conta
-            for k, r in enumerate(self.cfg.get("rotinas", [])[:3]):
-                p.botao(botoes, f"⚡ {r['nome']}", lambda k=k: self.rodar_rotina(k, c), "primario",
-                        fonte=p.fonte(-4, "bold"), pady=5, padx=4).grid(row=2 + k, column=0, columnspan=2,
-                                                                         sticky="ew", pady=(4, 0))
+        if not self.gravacao:  # um botão ⚡ por gravação que faz login etc.: faz tudo com esta conta
+            for k, (pasta, nome) in enumerate(getattr(self, "_grav_conta", [])[:3]):
+                p.botao(botoes, f"⚡ {nome}", lambda pasta=pasta, nome=nome: self.rodar_gravacao(pasta, nome, c),
+                        "primario", fonte=p.fonte(-4, "bold"), pady=5, padx=4).grid(
+                    row=2 + k, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         for wdg in (corpo, topo, onde, quando, email, linha, senha):
             wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
 
@@ -6907,13 +6946,6 @@ class PainelGravacoes:
             m.add_command(label="Criar conta passo a passo", command=self.assistente_iniciar)
         m.add_command(label="Guardar conta pronta…", command=self.editar_conta)
         m.add_command(label="Guardar várias de uma vez…", command=self.importar_contas)
-        m.add_command(label="Gravar rotina (os botões que eu clicar)", command=self.gravar_rotina)
-        if self.cfg.get("rotinas"):
-            sub = tk.Menu(m, tearoff=0)
-            for k, r in enumerate(self.cfg["rotinas"]):
-                passos = " → ".join(self.NOMES_ROTINA[x["acao"]] for x in r["passos"])
-                sub.add_command(label=f"{r['nome']}  ({passos})", command=lambda k=k: self.apagar_rotina(k))
-            m.add_cascade(label="Apagar rotina", menu=sub)
         m.add_command(label="Excluir contas…", command=self.excluir_contas)
         m.add_separator()
         self.var_achar = tk.BooleanVar(value=self.cfg.get("achar_campos", True))
@@ -6959,6 +6991,7 @@ class PainelGravacoes:
         n = len(contas)
         sub = self.subtitulo(f"E-mail e senha de cada conta · {n} guardada{'s' if n != 1 else ''}")
         self.faixa_rotina()
+        self._grav_conta = self.gravacoes_com_conta()
         self.rodape_status()
         acoes = tk.Frame(w, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
@@ -6968,15 +7001,12 @@ class PainelGravacoes:
         linha2 = tk.Frame(acoes, bg=t["bg"])
         linha2.pack(fill="x", pady=(6, 0))
         linha2.columnconfigure((0, 1), weight=1, uniform="c")
-        p.botao(linha2, "+ Guardar conta pronta", self.editar_conta, fonte=p.fonte(-3), pady=4).grid(
+        p.botao(linha2, "+ Guardar conta", self.editar_conta, fonte=p.fonte(-3), pady=4).grid(
             row=0, column=0, sticky="ew", padx=(0, 6))
-        p.botao(linha2, "🗑 Excluir contas…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
+        p.botao(linha2, "🗑 Excluir…", self.excluir_contas, fonte=p.fonte(-3), pady=4).grid(
             row=0, column=1, sticky="ew")
-        p.botao(linha2, "📋 Guardar várias de uma vez (colar ou bloco de notas)", self.importar_contas,
+        p.botao(linha2, "📋 Guardar várias de uma vez", self.importar_contas,
                 fonte=p.fonte(-3), pady=4).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        if self.rotina_gravando is None and not self.rotina_exec:
-            p.botao(linha2, "🎬 Gravar rotina (os botões que eu clicar)", self.gravar_rotina,
-                    fonte=p.fonte(-3), pady=4).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
         # Separadas pelo fim do e-mail (gmail.com, outlook.com...): um botão por grupo.
         dominios = {}
@@ -6990,7 +7020,7 @@ class PainelGravacoes:
             grupos = tk.Frame(w, bg=t["bg"])
             grupos.pack(fill="x", padx=14, pady=(0, 6))
             grupos.columnconfigure((0, 1), weight=1, uniform="d")
-            opcoes = [("", f"Todas ({n})")] + [(d, f"{d} ({q})") for d, q in sorted(dominios.items())]
+            opcoes = [("", f"Todas ({n})")] + [(d, f"{d if len(d) <= 15 else d[:13] + '…'} ({q})") for d, q in sorted(dominios.items())]
             for k, (d, rotulo) in enumerate(opcoes):
                 p.botao(grupos, rotulo, lambda d=d: self.filtrar_dominio(d),
                         "primario" if d == filtro else "neutro",
@@ -7794,7 +7824,7 @@ class PainelGravacoes:
         lendo = getattr(self, "lendo_empresa", False)
         sub = self.subtitulo("Dados da empresa para a conta profissional · "
                              f"{len(empresas)} empresa{'s' if len(empresas) != 1 else ''}")
-        self.faixa_rotina()
+        self.faixa_rotina()  # gravação em andamento
         self.rodape_status()
         acoes = tk.Frame(w, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
@@ -7931,9 +7961,6 @@ class PainelGravacoes:
         self.status("Preenchendo o formulário com os dados do CNPJ… não mexa no emulador.")
 
     def conectar_gerenciador(self, i):
-        if self.gravacao:
-            self.status("Termine ou cancele a gravação antes.", "erro")
-            return
         e = self.cfg["empresas"][i]
         imagem = os.path.join(DIR_EMPRESA, e["imagem"]) if e.get("imagem") else ""
         self.p.adb.agendar(self.p.adb.conectar_gerenciador, e.get("dados") or [], imagem)
@@ -8618,7 +8645,7 @@ class PainelGravacoes:
         w.configure(bg=t["bg"])
 
         self.construido_em = time.monotonic()
-        aba = "gravacoes" if self.gravacao else self.cfg.get("aba_direita", "gravacoes")
+        aba = self.cfg.get("aba_direita", "gravacoes")
         cab = tk.Frame(w, bg=t["bg"])
         cab.pack(fill="x", padx=14, pady=(12, 0))
         menus = {"gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
