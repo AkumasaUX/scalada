@@ -42,6 +42,12 @@ MAX_ATALHOS = 11  # teclas automáticas F1..F11 (o Windows reserva F12)
 ESPERA_MIN_MS, ESPERA_MAX_MS = 300, 6000  # limites da espera entre passos gravados
 ESPERAS = [(300, "0,3 s (tempo da gravação)"), (500, "0,5 s"), (1000, "1 s"), (1500, "1,5 s"),
            (2000, "2 s"), (3000, "3 s"), (5000, "5 s")]
+# Velocidade do replay em relação à gravação: (chave, rótulo, fator do tempo gravado, maior pausa em ms).
+# "rapido" é o jeito antigo: a espera mínima entre passos (ESPERAS), com no máximo ESPERA_MAX_MS.
+VELOCIDADES = [("igual", "Igual à gravação (dá para ver cada passo)", 1.0, 120000),
+               ("2x", "2× mais rápido (gravou em 10 min, faz em 5)", 0.5, 60000),
+               ("rapido", "Rápido (só a espera mínima entre passos)", 0.0, ESPERA_MAX_MS)]
+VELOCIDADE_PADRAO = "2x"
 # Botões do emulador que entram na gravação (nome no getevent -> KEYCODE do Android).
 TECLAS_GRAVAVEIS = {"KEY_BACK": 4, "KEY_HOMEPAGE": 3, "KEY_APPSELECT": 187}
 WINDOWS = sys.platform == "win32"
@@ -155,7 +161,8 @@ CONFIG_PADRAO = {
     "lado": "direita",          # "direita" ou "esquerda" do emulador
     "atraso_colar_ms": 400,     # tempo para o emulador sincronizar a área de transferência
     "gravacao_ativa": None,     # [pasta, nome] da gravação feita antes de cada mensagem
-    "espera_passos_ms": 1000,   # espera mínima entre um passo e outro no replay
+    "espera_passos_ms": 1000,   # espera mínima entre um passo e outro no replay (modo Rápido)
+    "velocidade_replay": "2x",  # replay em relação à gravação: "igual", "2x" ou "rapido"
     "painel_gravacoes": True,   # mostra a janela de gravações do outro lado do emulador
     "geometria_gravacoes": "",
     "pastas_fechadas": [],
@@ -973,6 +980,8 @@ def carregar():
         cfg["espera_passos_ms"] = max(0, int(cfg.get("espera_passos_ms", 1000)))
     except (TypeError, ValueError):
         cfg["espera_passos_ms"] = 1000
+    if cfg.get("velocidade_replay") not in [v[0] for v in VELOCIDADES]:
+        cfg["velocidade_replay"] = VELOCIDADE_PADRAO
     return dados
 
 
@@ -1490,9 +1499,15 @@ class Adb:
         return max(ESPERA_MIN_MS, int(self.cfg.get("espera_passos_ms", 1000)))
 
     def _esperar(self, passo):
-        ms, minimo = int(passo.get("espera_ms", 0)), self._espera_minima()
-        # A gravação guarda o tempo real entre os toques; a espera mínima deixa o replay mais calmo.
-        self.parar.wait(min(max(ms, minimo), max(ESPERA_MAX_MS, minimo)) / 1000)  # acorda se pedir para parar
+        ms = int(passo.get("espera_ms", 0))
+        chave = self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO)
+        _, _, fator, maior = next((v for v in VELOCIDADES if v[0] == chave), VELOCIDADES[1])
+        if fator:  # o tempo da gravação (ou a metade), sem pausas enormes (a pessoa foi buscar algo)
+            espera = min(max(int(ms * fator), ESPERA_MIN_MS), maior)
+        else:  # rápido: a gravação guarda o tempo real; a espera mínima deixa o replay mais calmo
+            minimo = self._espera_minima()
+            espera = min(max(ms, minimo), max(ESPERA_MAX_MS, minimo))
+        self.parar.wait(espera / 1000)  # acorda se pedir para parar
 
     def _executar(self, passos, esperar_primeiro):
         passos = [p for p in passos if "acao" not in p]  # botões do painel: quem faz é o painel
@@ -5129,6 +5144,14 @@ class Painel:
         else:
             self.mostrar_gravacoes()
 
+    def mudar_velocidade(self, chave):
+        self.cfg["velocidade_replay"] = chave
+        self.salvar()
+        rotulo = next(v[1] for v in VELOCIDADES if v[0] == chave)
+        if self.pg:
+            self.pg.construir()
+            self.pg.status(f"Velocidade do replay: {rotulo}.", "ok")
+
     def mudar_espera(self, ms):
         self.cfg["espera_passos_ms"] = ms
         self.salvar()
@@ -5368,7 +5391,13 @@ class Painel:
         for ms, rotulo in ESPERAS:
             esperas.add_radiobutton(label=rotulo, value=ms, variable=self.var_espera,
                                     command=lambda ms=ms: self.mudar_espera(ms))
-        m.add_cascade(label="Espera mínima entre passos", menu=esperas)
+        m.add_cascade(label="Espera mínima entre passos (no modo Rápido)", menu=esperas)
+        velocidades = self.novo_menu()
+        self.var_velocidade = tk.StringVar(value=self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO))
+        for chave, rotulo, _, _ in VELOCIDADES:
+            velocidades.add_radiobutton(label=rotulo, value=chave, variable=self.var_velocidade,
+                                        command=lambda c=chave: self.mudar_velocidade(c))
+        m.add_cascade(label="Velocidade do replay", menu=velocidades)
         m.add_separator()
         tecla = self.tecla_curtir()
         m.add_command(label=f"Curtir automático: a cada {self.intervalo_curtir()} s…",
@@ -8669,10 +8698,17 @@ class PainelGravacoes:
 
     def menu_espera(self, widget):
         m = self.p.novo_menu()
+        self.var_velocidade = tk.StringVar(value=self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO))
+        for chave, rotulo, _, _ in VELOCIDADES:
+            m.add_radiobutton(label=rotulo, value=chave, variable=self.var_velocidade,
+                              command=lambda c=chave: self.p.mudar_velocidade(c))
+        m.add_separator()
+        esperas = self.p.novo_menu()
         self.var_espera = tk.IntVar(value=self.cfg["espera_passos_ms"])
         for ms, rotulo in ESPERAS:
-            m.add_radiobutton(label=rotulo, value=ms, variable=self.var_espera,
-                              command=lambda ms=ms: self.p.mudar_espera(ms))
+            esperas.add_radiobutton(label=rotulo, value=ms, variable=self.var_espera,
+                                    command=lambda ms=ms: self.p.mudar_espera(ms))
+        m.add_cascade(label="Espera mínima entre passos (no modo Rápido)", menu=esperas)
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
 
     def menu_pasta(self, e, pasta, nomes):
@@ -8905,7 +8941,9 @@ class PainelGravacoes:
                                                           padx=(0, 6))
             p.botao(acoes, "+ Pasta", self.nova_pasta, fonte=p.fonte(-1), pady=8).grid(
                 row=0, column=2, sticky="ew")
-        espera = p.botao(acoes, f"Espera mínima entre passos: {rotulo_espera(self.cfg['espera_passos_ms']).split(' (')[0]}  ▾",
+        chave = self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO)
+        curto = {"igual": "igual à gravação", "2x": "2× mais rápido", "rapido": "rápido"}.get(chave, chave)
+        espera = p.botao(acoes, f"Velocidade do replay: {curto}  ▾",
                          lambda: self.menu_espera(espera), "icone", fonte=p.fonte(-4), pady=4)
         espera.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
