@@ -85,9 +85,11 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     coisa só: se já for de uma mensagem ou de outra gravação, passa para a nova (com aviso). A tecla aparece
     no cartão da gravação e fica guardada no arquivo dela (vai junto ao renomear ou mover; **Duplicar** e
     **Importar** criam a cópia sem tecla).
-  - **Espera mínima entre passos** (embaixo do painel de gravações, ou em ⚙): o replay espera pelo menos
-    esse tempo entre um passo e outro (padrão 1 s). Se os passos estiverem rápidos demais para o jogo,
-    aumente. "0,3 s" usa os tempos da gravação.
+  - **Velocidade do replay** (embaixo do painel de gravações, ou em ⚙): **Igual à gravação** (gravou em 10 min,
+    repete em 10: dá para ver cada passo), **2× mais rápido** (padrão: gravou em 10 min, faz em uns 5) ou
+    **Rápido** (o jeito antigo: só a espera mínima entre passos, no máximo 6 s, bom para jogo e chat). Pausa
+    muito longa na gravação fica limitada a 2 min (1 min no 2×). Os botões do painel na gravação (login,
+    Gerenciador…) sempre esperam terminar antes do próximo passo.
   - As gravações ficam em `gravacoes/<pasta>/<nome>.json`, ao lado do painel: dá para copiar a pasta para
     outro PC. A gravação única da versão anterior vira `gravacoes/Geral/Gravação 1`.
   - Funciona com o jogo em pé ou deitado. Se o jogo mudar de layout, grave de novo. Se a caixa demorar
