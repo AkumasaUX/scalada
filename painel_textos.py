@@ -6292,7 +6292,7 @@ class PainelGravacoes:
         self.mudou()
         self.status(f"{nome} apagada.")
 
-    def apagar_varias(self):
+    def apagar_varias(self, marcar=None):
         """Janela para escolher várias gravações (ou todas) e apagar de uma vez. Pode limpar também as fotos
         que o painel já mandou para a galeria do emulador, que vão se acumulando."""
         p, t = self.p, self.p.t
@@ -6320,8 +6320,11 @@ class PainelGravacoes:
             lb.configure(yscrollcommand=barra.set)
             barra.pack(side="right", fill="y")
             lb.pack(side="left", fill="both", expand=True, padx=1, pady=1)
-            for pasta, nome in itens:
+            for k, (pasta, nome) in enumerate(itens):
                 lb.insert("end", f"{pasta} / {nome}")
+                if marcar == (pasta, nome):  # veio do botão direito numa gravação
+                    lb.selection_set(k)
+                    lb.see(k)
         contador = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w")
         contador.pack(fill="x", pady=(6, 0))
         rapidos = tk.Frame(d, bg=t["bg"])
@@ -6336,8 +6339,11 @@ class PainelGravacoes:
         def escolhidas():
             return [itens[i] for i in lb.curselection()] if lb else []
 
+        confirmar = [False]  # a confirmação é no próprio botão (uma janelinha do Windows pode ficar escondida)
+
         def atualizar(e=None):
             n = len(escolhidas())
+            confirmar[0] = False
             contador.configure(text=f"{n} escolhida{'s' if n != 1 else ''}", fg=t["muted"])
             if btn_apagar:
                 btn_apagar.label.configure(text=f"Apagar {n}" if n else "Apagar")
@@ -6360,7 +6366,11 @@ class PainelGravacoes:
             if fotos.get():
                 pergunta += ("\n\n" if n else "") + "Apagar as fotos que o painel mandou para o celular " \
                             "(pasta Perfil da galeria)?"
-            if not messagebox.askyesno("Apagar", pergunta + "\n\nNão dá para desfazer.", parent=d):
+            if not confirmar[0]:
+                confirmar[0] = True
+                contador.configure(text=pergunta.replace("\n\n", "\n") + "\nNão dá para desfazer. "
+                                   "Clique de novo para confirmar.", fg=t["erro"], justify="left", wraplength=320)
+                btn_apagar.label.configure(text=f"Sim, apagar {n}" if n else "Sim, apagar")
                 return
             falhas = 0
             for pasta, nome in lista:
@@ -6384,6 +6394,7 @@ class PainelGravacoes:
                     pass
             if fotos.get():
                 threading.Thread(target=self.p.adb.limpar_fotos_enviadas, daemon=True).start()
+            registrar(f"gravações apagadas: {[f'{pa}/{no}' for pa, no in lista]} (falhas: {falhas})")
             self.p.salvar()
             d.destroy()
             self.mudou()
@@ -9092,7 +9103,7 @@ class PainelGravacoes:
         m.add_command(label="Duplicar", command=lambda: self.duplicar(pasta, nome))
         m.add_command(label="Exportar cópia…", command=lambda: self.exportar(pasta, nome))
         m.add_separator()
-        m.add_command(label="Apagar", command=lambda: self.apagar(pasta, nome))
+        m.add_command(label="Apagar…", command=lambda: self.apagar_varias((pasta, nome)))
         m.tk_popup(e.x_root, e.y_root)
 
     def pedir_nome(self, titulo, rotulo, inicial, aceitar, pastas=None, pasta_inicial=None,
