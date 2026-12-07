@@ -2207,8 +2207,8 @@ class Adb:
         while not self.codigos.empty():  # descarta resposta velha
             self.codigos.get_nowait()
         auto = self.emails_vistos is not None
-        self.ui.put(("pedir_codigo", onde, auto))
-        codigo, fim, proxima = None, time.monotonic() + 300, 0.0
+        self.ui.put(("pedir_codigo", onde, auto, self.email_login))
+        codigo, fim, proxima = None, time.monotonic() + 900, 0.0  # 15 min: dá tempo de abrir o e-mail e colar
         while codigo is None and time.monotonic() < fim:
             try:
                 codigo = self.codigos.get(timeout=2)
@@ -2222,6 +2222,7 @@ class Adb:
                     codigo = achado
                     self.ui.put(("codigo_auto", achado))
         if codigo is None:
+            self.ui.put(("codigo_fechar",))
             return False
         codigo = re.sub(r"\s", "", codigo or "")
         if not codigo:
@@ -4334,7 +4335,9 @@ class Painel:
                 elif msg[0] == "proxy":
                     self.receber_proxy(msg)
                 elif msg[0] == "pedir_codigo":
-                    self.pedir_codigo(msg[1], msg[2] if len(msg) > 2 else False)
+                    self.pedir_codigo(msg[1], msg[2] if len(msg) > 2 else False, msg[3] if len(msg) > 3 else "")
+                elif msg[0] == "codigo_fechar":
+                    self.fechar_jan_codigo()
                 elif msg[0] == "codigo_auto":
                     self.codigo_automatico(msg[1])
                 elif msg[0] == "login_aviso":
@@ -4789,43 +4792,57 @@ class Painel:
 
     def codigo_automatico(self, codigo):
         """O painel achou o código na Caixa de Recebimento e já digitou: fecha a caixinha."""
-        jan = getattr(self, "jan_codigo", None)
-        if jan is not None:
-            jan.respondeu.append(1)
-            try:
-                jan.destroy()
-            except tk.TclError:
-                pass
-            self.jan_codigo = None
+        self.fechar_jan_codigo()
         aviso = f"Código {codigo} pego no e-mail e colocado sozinho."
         self.status(aviso, "ok")
         if self.pg:
             self.pg.status(aviso, "ok")
 
-    def pedir_codigo(self, onde, auto=False):
-        """Caixinha para colar o código do e-mail durante o login (Adb.entrar_site_e_app).
-        auto: o e-mail está na Caixa de Recebimento e o painel procura o código sozinho."""
+    def fechar_jan_codigo(self):
+        jan = getattr(self, "jan_codigo", None)
+        self.jan_codigo = None
+        if jan is not None:
+            jan.respondeu.append(1)  # fechar daqui não conta como resposta
+            try:
+                jan.destroy()
+            except tk.TclError:
+                pass
+
+    def pedir_codigo(self, onde, auto=False, email="", ao_enviar=None, sugestao=""):
+        """Caixinha para colar o código do e-mail (login, criar conta, Gerenciador, gravação).
+        auto: o e-mail está na Caixa de Recebimento (scalefleet) e o painel procura o código sozinho.
+        ao_enviar(codigo): quem recebe o código ("" = fechou sem código); sem ele, vai para o adb."""
+        self.fechar_jan_codigo()
         lugar = {"site": "site", "gerenciador": "Gerenciador"}.get(onde, "app")
-        aviso = (f"O {lugar} do TikTok pediu o código do e-mail. "
+        conta = f" ({email})" if email else ""
+        aviso = (f"O {lugar} do TikTok pediu o código do e-mail{conta}. "
                  + ("Procurando o código na Caixa de Recebimento: ele entra sozinho." if auto
-                    else "Cole o código na caixinha."))
-        self.status(aviso)
+                    else "Este e-mail não é da Caixa de Recebimento: abra o e-mail, copie o código e cole "
+                         "na caixinha. Depois a gravação continua sozinha."))
+        self.status(aviso, "info" if auto else "erro")
         if self.pg:
-            self.pg.status(aviso)
+            self.pg.status(aviso, "info" if auto else "erro")
         jan = tk.Toplevel(self.root)
         jan.title("Código do TikTok")
         jan.attributes("-topmost", True)
         jan.configure(bg=self.t["bg"], padx=16, pady=14)
         tk.Label(jan, text="Código que chegou no e-mail:", font=self.fonte(0, "bold"), bg=self.t["bg"],
                  fg=self.t["text"]).pack(anchor="w")
+        if email:
+            tk.Label(jan, text=email, font=self.fonte(-2, "bold"), bg=self.t["bg"], fg=self.t["accent"],
+                     justify="left").pack(anchor="w")
+        if not auto:
+            tk.Label(jan, text="Abra esse e-mail (Gmail, Outlook…), copie o código do TikTok\n"
+                               "e clique em Colar e depois em Enviar.", font=self.fonte(-4), bg=self.t["bg"],
+                     fg=self.t["muted"], justify="left").pack(anchor="w")
         if auto:
             tk.Label(jan, text="Procurando sozinho no e-mail… não precisa fazer nada.\n"
                                "Se demorar, cole aqui.", font=self.fonte(-4), bg=self.t["bg"],
                      fg=self.t["muted"], justify="left").pack(anchor="w")
-        var = tk.StringVar()
+        var = tk.StringVar(value=sugestao)
         try:  # já vem com o que estiver copiado, se parecer um código
             copiado = self.root.clipboard_get().strip()
-            if re.fullmatch(r"[A-Za-z0-9]{4,8}", copiado):
+            if not sugestao and re.fullmatch(r"[A-Za-z0-9]{4,8}", copiado):
                 var.set(copiado)
         except tk.TclError:
             pass
@@ -4839,8 +4856,13 @@ class Painel:
             if respondeu:
                 return
             respondeu.append(1)
-            self.adb.codigos.put(codigo)
+            if self.jan_codigo is jan:
+                self.jan_codigo = None
             jan.destroy()
+            if ao_enviar:
+                ao_enviar(re.sub(r"\s", "", codigo or ""))
+            else:
+                self.adb.codigos.put(codigo)
         linha = tk.Frame(jan, bg=self.t["bg"])
         linha.pack(fill="x")
         def colar():
@@ -4855,6 +4877,9 @@ class Painel:
         jan.protocol("WM_DELETE_WINDOW", lambda: enviar(""))
         campo.bind("<Return>", lambda e: enviar(var.get()))
         campo.focus_force()
+        jan.lift()
+        if not auto:
+            jan.bell()  # chama a atenção: precisa de alguém colar o código
 
     def receber_gerenciador(self, estado, detalhe):
         """Resultado de Adb.conectar_gerenciador (aba Empresa → Conectar ao Gerenciador)."""
@@ -5930,6 +5955,7 @@ class PainelGravacoes:
         self.mostrar_ocultos = False  # aba E-mails: mostra as contas escondidas
         self.senhas_visiveis = set()  # aba Contas: índices com a senha à mostra
         self.rotina_exec = None       # gravação com botões do painel rodando: {"nome", "partes", "i", "conta", "espera"}
+        self.conta_gravando = ""
         self.fila = None              # a mesma gravação em várias contas, uma por vez: {"pasta", "nome", "contas", "i", ...}
         for r in painel.cfg.pop("rotinas", None) or []:  # rotinas da versão anterior viram gravações
             try:
@@ -6076,6 +6102,7 @@ class PainelGravacoes:
         g = threading.Event()
         g.proc, g.pronto, g.passos, g.ultimo = None, False, [], None
         self.gravacao = g
+        self.conta_gravando = ""  # e-mail da conta usada nesta gravação (para o 🔑 Código)
         self.construir()
         self.mostrar_gravacao()
         threading.Thread(target=self.p.adb.gravar_toques, args=(g,), daemon=True).start()
@@ -7042,6 +7069,21 @@ class PainelGravacoes:
         m.add_command(label="Apagar", command=lambda: self.apagar_conta(i))
         m.tk_popup(e.x_root, e.y_root)
 
+    def codigo_na_gravacao(self):
+        """Botão 🔑 da gravação: pede o código (já preenchido se o e-mail for da Caixa de Recebimento), cola
+        e anota "Colar código" na gravação. No replay, cada conta recebe o código dela."""
+        email = getattr(self, "conta_gravando", "") or self.p.entrando_conta or ""
+        auto = self.caixa_tem(email)
+        sugestao = ""
+        if auto:
+            achado = self.p.ultimo_codigo(email)
+            sugestao = achado[0] if achado else ""
+
+        def recebeu(codigo):
+            if codigo:
+                self.fazer("colar_codigo", codigo=codigo, email=email)
+        self.p.pedir_codigo("app", False, email, ao_enviar=recebeu, sugestao=sugestao)
+
     def _pode_entrar(self, c):
         if not (c.get("email") and c.get("senha")):
             self.status("Esta conta não tem e-mail e senha guardados. Clique com o botão direito → Editar.", "erro")
@@ -7050,6 +7092,8 @@ class PainelGravacoes:
             self.status(f"Espere terminar o login de {self.p.entrando_conta}.", "erro")  # um por vez: sem misturar
             return False
         self.p.entrando_conta, self.p.entrando_desde = c["email"], time.monotonic()
+        if self.gravacao:
+            self.conta_gravando = c["email"]
         return True
 
     def entrar_pelo_chrome(self, c):
@@ -7072,6 +7116,8 @@ class PainelGravacoes:
         return True
 
     def colar_da_conta(self, c, chave):
+        if self.gravacao:
+            self.conta_gravando = c["email"]  # o 🔑 Código da gravação já sabe de qual e-mail é
         self.colar(c[chave], c["email"] if chave == "email" else "senha")
         self.rotina_anotar("colar_" + chave)
 
@@ -7163,7 +7209,7 @@ class PainelGravacoes:
                 self.conta_terminou(ex, False, f"não deu para fazer {NOMES_ACAO[passo['acao']]}")
             elif isinstance(espera, str):
                 ex["espera"] = espera
-                limite = {"login": 600, "gerenciador": 900, "empresa_form": 300}.get(espera)
+                limite = {"login": 1200, "gerenciador": 1500, "empresa_form": 300}.get(espera)
                 if limite:  # se o aviso de "terminou" nunca vier, não fica parado para sempre
                     i = ex["i"]
                     self.win.after(limite * 1000, lambda: self.rotina_exec is ex and ex["i"] == i
@@ -7337,8 +7383,11 @@ class PainelGravacoes:
             return 4
         if acao == "colar_codigo":
             if ex is None:  # clique agora: cola o código da tela
-                self.colar(passo.get("codigo", ""), f"código {passo.get('codigo', '')}")
+                if passo.get("codigo"):
+                    self.colar_codigo(passo["codigo"])
                 return 4
+            ex.pop("caixinha", None)
+            ex.pop("codigo_ok", None)
             email = c["email"] if c else passo.get("email") or None
             self._esperar_codigo(email, ex, time.monotonic() + 180)
             return "codigo"
@@ -7382,20 +7431,51 @@ class PainelGravacoes:
             return "gerenciador"
         return 2
 
+    def caixa_tem(self, email):
+        """O e-mail está na Caixa de Recebimento (scalefleet)? Aí o código chega sozinho."""
+        d = self.p.email_dados
+        email = (email or "").strip().lower()
+        return bool(email and d and any(str(c.get("email", "")).strip().lower() == email for c in d["contas"]))
+
+    def colar_codigo(self, codigo):
+        """Digita o código no campo de código da tela (acha o campo sozinho)."""
+        self.p.enviar_texto(codigo, f"código {codigo}", gravacao=False, campo="codigo")
+        self.status(f"Colando o código {codigo} no emulador…")
+
     def _esperar_codigo(self, email, ex, prazo):
-        """Replay de "Colar código": espera chegar um código novo na Caixa de Recebimento e cola."""
-        if self.rotina_exec is not ex:
+        """Replay de "Colar código". E-mail da Caixa de Recebimento (scalefleet): espera o código novo chegar
+        e cola sozinho (a caixinha fica aberta para colar à mão se demorar). Outro e-mail (Gmail, Outlook…):
+        abre a caixinha na hora; quando a pessoa cola o código, a gravação continua."""
+        if self.rotina_exec is not ex or ex.get("codigo_ok"):
             return
+        auto = self.caixa_tem(email)
+        if not ex.get("caixinha"):
+            ex["caixinha"] = True
+            self.p.pedir_codigo("app", auto, email or "", ao_enviar=lambda cod: self._codigo_da_caixinha(ex, cod))
+        if not auto:
+            return  # espera a pessoa colar
         achado = self.p.ultimo_codigo(email, ex["ignorar"])
         if achado:
+            ex["codigo_ok"] = True
             codigo = achado[0]
-            self.colar(codigo, f"código {codigo}")
-            self.win.after(1500, lambda: self.rotina_evento("codigo", True))
+            self.p.fechar_jan_codigo()
+            self.colar_codigo(codigo)
+            self.win.after(2500, lambda: self.rotina_evento("codigo", True))
             return
-        if time.monotonic() > prazo:
-            return self.rotina_evento("codigo", False, "o código não chegou no e-mail em 3 minutos")
+        if time.monotonic() > prazo:  # não chegou sozinho: fica só a caixinha (cola à mão)
+            return self.status("O código não chegou sozinho em 3 minutos: copie do e-mail e cole na caixinha.",
+                               "erro")
         self.status("Esperando o código chegar no e-mail…")
         self.win.after(3000, lambda: self._esperar_codigo(email, ex, prazo))
+
+    def _codigo_da_caixinha(self, ex, codigo):
+        if self.rotina_exec is not ex or ex.get("codigo_ok"):
+            return
+        if not codigo:
+            return self.rotina_evento("codigo", False, "a caixinha do código foi fechada sem código")
+        ex["codigo_ok"] = True
+        self.colar_codigo(codigo)
+        self.win.after(2500, lambda: self.rotina_evento("codigo", True))
 
     def rotina_evento(self, tipo, ok, detalhe=""):
         """Um login, o Gerenciador ou os toques terminaram: segue para o próximo passo ou para."""
@@ -7444,6 +7524,8 @@ class PainelGravacoes:
                 row=0, column=0, sticky="ew", padx=(0, 4))
             p.botao(botoes, "Cancelar", self.botao_gravar, fonte=p.fonte(-4), pady=3).grid(
                 row=0, column=1, sticky="ew")
+            p.botao(botoes, "🔑 Colar código do e-mail", self.codigo_na_gravacao, "primario",
+                    fonte=p.fonte(-4, "bold"), pady=3).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.atualizar_faixa_rotina()
 
     def atualizar_faixa_rotina(self):
@@ -9300,6 +9382,8 @@ class PainelGravacoes:
                 row=1, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
             p.botao(acoes, "Concluir", self.concluir, fonte=p.fonte(-2), pady=8).grid(
                 row=1, column=2, sticky="ew", pady=(6, 0))
+            p.botao(acoes, "🔑 Colar código do e-mail", self.codigo_na_gravacao, "primario",
+                    fonte=p.fonte(-2, "bold"), pady=6).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         else:
             p.botao(acoes, "● Gravar nova", lambda: self.botao_gravar(), "primario",
                     fonte=p.fonte(-1, "bold"), pady=8).grid(row=0, column=0, columnspan=2, sticky="ew",

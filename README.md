@@ -102,6 +102,15 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     cima que não estava na gravação (escolher conta do Google, pedido de permissão), o painel toca no X/Close dela
     (nunca aperta Voltar às cegas: se a janela já sumiu, Voltar faria o app voltar uma tela a mais);
     se o app certo ainda estiver abrindo, espera até 10 s antes de tocar.
+  - **Código do e-mail (login, criar conta, Gerenciador)**: conta com e-mail da Caixa de Recebimento
+    (@scalefleet.com.br) → o painel pega o código sozinho e a gravação segue. Qualquer outro e-mail (Gmail,
+    Outlook, temporário) → abre a caixinha **Código do TikTok** com o e-mail da conta (com um bip); copie o
+    código do e-mail, clique em **Colar** e **Enviar**, e a gravação continua sozinha até o fim. A caixinha
+    espera até 15 min. Se o e-mail scalefleet demorar mais de 3 min, dá para colar à mão na mesma caixinha.
+  - **🔑 Colar código do e-mail** (aparece enquanto grava, embaixo e na faixa vermelha): use na tela do código
+    em vez de digitar. Ele cola o código e anota "Colar código" na gravação; no replay cada conta recebe o
+    código dela (sozinho na scalefleet, pela caixinha nas outras). Com ▶ Pelo app o código já é tratado
+    dentro do login, não precisa do 🔑.
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A confirmação é no próprio botão (ele vira
     **Sim, apagar N**: clique de novo), sem janelinha do Windows que pode ficar escondida atrás do painel. O
