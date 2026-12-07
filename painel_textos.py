@@ -1534,16 +1534,34 @@ class Adb:
             if not app or app == esperado:
                 return
             if app in self.PACOTES_INTRUSOS and fechou < 3:
-                registrar(f"replay: fechei uma janela por cima ({app})")
-                self.ui.put(("status", "Apareceu uma janela por cima (Google/permissão): fechei e continuei.",
-                             False))
-                self.tecla(4)
                 fechou += 1
-                self.parar.wait(1.2)
+                if self._fechar_intrusa(app):
+                    registrar(f"replay: fechei uma janela por cima ({app})")
+                    self.ui.put(("status", "Apareceu uma janela por cima (Google/permissão): fechei e continuei.",
+                                 False))
+                self.parar.wait(1.5)
                 continue
             if not esperado or time.monotonic() > prazo:
                 return  # gravação antiga (sem o app) ou o app não veio: toca assim mesmo
             self.parar.wait(0.7)  # o app ainda está abrindo
+
+    FECHAR_INTRUSA = ("close", "fechar", "cancel", "cancelar", "not now", "agora nao", "no thanks",
+                      "nao, obrigado", "don't allow", "nao permitir", "deny", "negar", "dismiss", "dispensar")
+
+    def _fechar_intrusa(self, app):
+        """Toca no X/Fechar da própria janela. Nunca usa Voltar às cegas: se a janela já tiver sumido,
+        o Voltar cairia no app e desandaria o resto do replay (ex.: voltar uma tela a mais no TikTok)."""
+        nos = [n for n in self.ler_tela() if n.get("package") == app]
+        if not nos:
+            return False  # já fechou sozinha
+        alvo = self._achar(nos, *self.FECHAR_INTRUSA)
+        if alvo:
+            self._tocar(alvo)
+            return True
+        if app == self._app_em_foco():  # sem botão de fechar, e ela continua na frente: aí sim Voltar
+            self.tecla(4)
+            return True
+        return False
 
     def _executar(self, passos, esperar_primeiro):
         passos = [p for p in passos if "acao" not in p]  # botões do painel: quem faz é o painel
