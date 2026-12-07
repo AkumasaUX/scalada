@@ -111,6 +111,15 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     em vez de digitar. Ele cola o código e anota "Colar código" na gravação; no replay cada conta recebe o
     código dela (sozinho na scalefleet, pela caixinha nas outras). Com ▶ Pelo app o código já é tratado
     dentro do login, não precisa do 🔑.
+  - **Botões do painel principal também entram na gravação**: Trocar proxy (próximo, aleatório, baixar, buscar
+    novos), Remover proxy, ♻ Limpar dados e cache / Desinstalar e reinstalar (TikTok, Studio ou os dois), as
+    mensagens, Colar, Enter e Curtir automático. No replay o painel faz igual e espera terminar (o proxy
+    trocar, o app reinstalar) antes do próximo passo; não pergunta de novo o que já foi confirmado ao gravar.
+    Ficam de fora só o que não mexe no emulador (⚙, + Nova, Acoplado) e "Reinstalar o emulador" (desliga o
+    emulador e cortaria a gravação).
+  - **Clicar numa gravação = rodar agora, ao vivo** (igual ao ▶), na velocidade escolhida. "Usar antes das
+    mensagens" (rodar antes de cada mensagem) ficou só no botão direito; ao atualizar, a gravação que estava em
+    uso foi tirada uma vez, e gravação nova não fica mais em uso sozinha.
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A confirmação é no próprio botão (ele vira
     **Sim, apagar N**: clique de novo), sem janelinha do Windows que pode ficar escondida atrás do painel. O
