@@ -103,7 +103,9 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     (nunca aperta Voltar às cegas: se a janela já sumiu, Voltar faria o app voltar uma tela a mais);
     se o app certo ainda estiver abrindo, espera até 10 s antes de tocar.
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
-    apaga de uma vez; a pasta que fica vazia some (menos a Geral). A caixinha **Limpar também as fotos que o
+    apaga de uma vez; a pasta que fica vazia some (menos a Geral). A confirmação é no próprio botão (ele vira
+    **Sim, apagar N**: clique de novo), sem janelinha do Windows que pode ficar escondida atrás do painel. O
+    **Apagar…** do botão direito numa gravação abre a mesma janela já com ela marcada. Fica anotado no erros.log. A caixinha **Limpar também as fotos que o
     painel mandou para o celular** apaga a pasta `Pictures/Perfil` do emulador (as fotos de perfil e do CNPJ
     que foram se acumulando na galeria); as fotos da aba Fotos no PC continuam.
   - Se o adb der erro no meio de uma gravação com botões (login, Gerenciador…), ela para e diz em que passo
