@@ -45,6 +45,13 @@ ESPERAS = [(300, "0,3 s (tempo da gravação)"), (500, "0,5 s"), (1000, "1 s"), 
 # Botões do emulador que entram na gravação (nome no getevent -> KEYCODE do Android).
 TECLAS_GRAVAVEIS = {"KEY_BACK": 4, "KEY_HOMEPAGE": 3, "KEY_APPSELECT": 187}
 WINDOWS = sys.platform == "win32"
+LINUX = sys.platform.startswith("linux")
+try:  # Waydroid e teclas globais no Linux (waydroid_linux.py, ao lado do painel)
+    import waydroid_linux as wd
+except ImportError:
+    wd = None
+# Linux numa sessão X11 (Linux Mint Cinnamon): dá para grudar o painel na janela do Waydroid
+X11 = bool(LINUX and wd and os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
 
 VK_F1 = 0x70
 MOD_ALT, MOD_CONTROL, MOD_SHIFT = 1, 2, 4
@@ -130,12 +137,14 @@ CONFIG_PADRAO = {
     "adb": "",                  # vazio = procura no PATH e no Android SDK
     "emulador": "",             # caminho do emulator.exe; vazio = procura no Android SDK
     "avd": "",                  # aparelho virtual que o botão Ligar emulador abre (vazio = o primeiro)
+    "trocar_android_id": True,  # sorteia um Android ID novo toda vez que o painel liga o emulador
     "app_ao_ligar": "com.ss.android.tt.creator",  # app aberto quando o emulador liga (padrão: TikTok Studio)
     "ram_emulador_mb": 4096,   # RAM do emulador ao ligar pelo painel (0 = a do config.ini do aparelho)
     "gpu_emulador": "swiftshader_indirect",  # GPU do emulador ao ligar pelo painel ("" = a do config.ini)
     "emulador_leve": True,      # antes de ligar, deixa o aparelho leve (CONFIG_LEVE) e, uma vez, o Android
     "leve_android": [],         # aparelhos em que as animações e os apps pesados já foram desligados
-    "nucleos_emulador": 2,     # núcleos de CPU do emulador ao ligar pelo painel (0 = os do config.ini)
+    "nucleos_emulador": 4 if (os.cpu_count() or 0) >= 8 else 2,  # núcleos do emulador (0 = os do config.ini)
+    "nucleos_4": False,         # já passou de 2 para 4 núcleos (uma vez só, em 04/12/2026)
     "senhas_listas": None,      # {"nomes": [...], "datas": [...], "animais": [...]}; None = SENHA_LISTAS_PADRAO
     "senhas": [],               # senhas já geradas, a mais nova primeiro: [{"senha": ..., "quando": ...}]
     "contas": [],               # contas criadas: [{"email", "senha", "onde", "quando"}], a mais nova primeiro
@@ -150,8 +159,8 @@ CONFIG_PADRAO = {
     "fonte": 16,
     "tema": "claro",            # "claro", "escuro" ou "alto contraste"
     "modo": "colar",            # "colar" ou "digitar"
-    "atalhos_globais": True,    # F1-F11 funcionam mesmo com o emulador em foco (Windows)
-    "acoplar": True,            # gruda o painel na lateral do emulador (Windows)
+    "atalhos_globais": True,    # F1-F11 funcionam mesmo com o emulador em foco (Windows; Linux pelo /dev/input)
+    "acoplar": True,            # gruda o painel na lateral do emulador (Windows e Linux X11)
     "lado": "direita",          # "direita" ou "esquerda" do emulador
     "atraso_colar_ms": 400,     # tempo para o emulador sincronizar a área de transferência
     "gravacao_ativa": None,     # [pasta, nome] da gravação feita antes de cada mensagem
@@ -898,12 +907,20 @@ def carregar():
         if isinstance(contas, list) else []
     ocultos = cfg.get("emails_ocultos")
     cfg["emails_ocultos"] = [e for e in ocultos if isinstance(e, str)] if isinstance(ocultos, list) else []
+    # 2026-12-06: as caixas passaram de nome.sobrenome@docs.scalefleet.com.br para nomesobrenome@scalefleet.com.br
+    cfg["emails_ocultos"] = list(dict.fromkeys(
+        e.split("@")[0].replace(".", "") + "@scalefleet.com.br" if e.lower().endswith("@docs.scalefleet.com.br") else e
+        for e in cfg["emails_ocultos"]))
     if not isinstance(cfg.get("bios"), list):
         cfg["bios"] = None
     proxies = cfg.get("proxies")
     cfg["proxies"] = [p for p in proxies if isinstance(p, str) and p] if isinstance(proxies, list) else []
     if not isinstance(cfg.get("proxy_atual"), str):
         cfg["proxy_atual"] = ""
+    if not cfg.get("nucleos_4"):  # uma vez só: 2 núcleos deixavam o emulador lento com o PC sobrando
+        if int(cfg.get("nucleos_emulador") or 0) == 2 and (os.cpu_count() or 0) >= 8:
+            cfg["nucleos_emulador"] = 4
+        cfg["nucleos_4"] = True
     leves = cfg.get("leve_android")
     cfg["leve_android"] = [a for a in leves if isinstance(a, str)] if isinstance(leves, list) else []
     sugerir_teclas_acoes(dados)
@@ -1149,7 +1166,20 @@ APPS_PESADOS = (
     "com.google.android.apps.youtube.music", "com.google.android.apps.messaging", "com.google.android.calendar",
     "com.google.android.apps.docs", "com.google.android.apps.wellbeing", "com.google.android.googlequicksearchbox",
     "com.google.android.apps.restore", "com.google.android.projection.gearhead", "com.google.android.apps.safetyhub",
+    # desde 04/12/2026: rodam sozinhos em segundo plano e gastam CPU à toa
+    "com.google.android.as", "com.google.android.as.oss", "com.google.android.apps.accessibility.voiceaccess",
+    "com.google.android.marvin.talkback", "com.google.android.glasses.core", "com.google.android.feedback",
+    "com.google.android.tts", "com.google.android.printservice.recommendation", "com.google.android.deskclock",
+    # Play Store: sincroniza o tempo todo e atualizaria o TikTok sozinha, mudando a tela das gravações.
+    # O TikTok é instalado pelo botão ♻ do painel, sem ela.
+    "com.android.vending",
 )
+# Ajustes globais do Android que tiram trabalho de fundo (Bluetooth e buscas de Wi-Fi/Bluetooth).
+AJUSTES_LEVES = (("bluetooth_on", "0"), ("ble_scan_always_enabled", "0"), ("wifi_scan_always_enabled", "0"),
+                 ("window_animation_scale", "0"), ("transition_animation_scale", "0"),
+                 ("animator_duration_scale", "0"))
+# Sobe quando APPS_PESADOS ou AJUSTES_LEVES mudam: os aparelhos já deixados leves recebem a lista nova.
+VERSAO_LEVE = 2
 
 
 def ajustar_config_ini(caminho, valores):
@@ -1190,6 +1220,8 @@ class Adb:
         self.cfg = cfg
         self.ui = ui  # fila de mensagens para a janela
         self.caminho = achar_adb(cfg.get("adb", ""))
+        self.waydroid = bool(LINUX and wd and wd.instalado())  # Linux: o "emulador" é o Waydroid
+        self.serial_wd = None  # "IP:5555" do Waydroid quando ligado
         self.adbkb_ativo = False
         self.parar = threading.Event()  # interrompe o replay dos passos
         self.fila_cmd = queue.Queue()
@@ -1237,10 +1269,13 @@ class Adb:
             return serial
         saida = self._rodar(["devices"])
         devs = [l.split("\t")[0] for l in saida.splitlines()[1:] if l.strip().endswith("\tdevice")]
+        if not devs and self.waydroid and self.conectar_waydroid():
+            saida = self._rodar(["devices"])
+            devs = [l.split("\t")[0] for l in saida.splitlines()[1:] if l.strip().endswith("\tdevice")]
         if not devs:
             self._serial_guardado = (None, 0.0)
             raise AdbErro("Nenhum emulador conectado. Ligue o emulador e tente de novo.")
-        emuladores = [d for d in devs if d.startswith("emulator-")]
+        emuladores = [d for d in devs if d.startswith("emulator-") or d == self.serial_wd]
         self._serial_guardado = ((emuladores or devs)[0], time.monotonic())
         return self._serial_guardado[0]
 
@@ -1349,8 +1384,8 @@ class Adb:
         try:
             serial = self._serial()
             telas = self._telas_toque()
-            if not telas:
-                raise AdbErro("não achei a tela de toque do emulador")
+            if not telas:  # Waydroid (mouse vira toque): lê os toques pelo Android, não pela tela
+                return self._gravar_por_dumpsys(parar)
             larg, alt = self._tamanho()
             rot = [self._rotacao()]
             flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
@@ -1415,6 +1450,67 @@ class Adb:
             parar.set()
             self.ui.put(("grav_erro", "A conexão com o emulador caiu durante a gravação."))
 
+    _RE_TOQUE = re.compile(r"MotionEvent\(.*?action=DOWN\b.*?pointers=\[0: \((-?[\d.]+), (-?[\d.]+)\)")
+    _RE_TECLA = re.compile(r"KeyEvent\(.*?action=DOWN\b.*?keyCode=(?:\w+\()?(\d+)")
+
+    def _eventos_recentes(self):
+        """Últimos eventos que o Android entregou (dumpsys input → RecentQueue), do mais velho ao mais novo:
+        [(identidade, ("toque", x, y) ou ("tecla", codigo))]."""
+        saida = self.shell("dumpsys", "input", timeout=10)
+        eventos, dentro = [], False
+        for linha in saida.splitlines():
+            if "RecentQueue" in linha:
+                dentro = True
+                continue
+            if dentro and not re.match(r"\s+(MotionEvent|KeyEvent|\w+Event)\(", linha):
+                if linha.strip():
+                    dentro = False
+                continue
+            if not dentro:
+                continue
+            ident = re.sub(r",?\s*age=[\d.]+\s*m?s", "", linha.strip())
+            m = self._RE_TOQUE.search(linha)
+            if m:
+                eventos.append((ident, ("toque", round(float(m.group(1))), round(float(m.group(2))))))
+                continue
+            m = self._RE_TECLA.search(linha)
+            if m and int(m.group(1)) in TECLAS_GRAVAVEIS.values():
+                eventos.append((ident, ("tecla", int(m.group(1)))))
+        return eventos
+
+    def _gravar_por_dumpsys(self, parar):
+        """Gravação para o Waydroid: o getevent não enxerga o mouse/toque dele, então pergunta ao Android,
+        várias vezes por segundo, quais toques ele recebeu. As posições já vêm na orientação atual da tela."""
+        try:
+            vistos = {i for i, _ in self._eventos_recentes()}
+        except AdbErro as e:
+            if not parar.is_set():
+                self.ui.put(("grav_erro", f"Não consegui gravar: {e}"))
+            return
+        self.ui.put(("grav_pronto",))
+        falhas = 0
+        while not parar.wait(0.3):
+            try:
+                eventos = self._eventos_recentes()
+                falhas = 0
+            except AdbErro:
+                falhas += 1
+                if falhas >= 5:
+                    parar.set()
+                    self.ui.put(("grav_erro", "A conexão com o emulador caiu durante a gravação."))
+                    return
+                continue
+            for ident, ev in eventos:
+                if ident in vistos:
+                    continue
+                vistos.add(ident)
+                if ev[0] == "toque":
+                    self.ui.put(("grav_toque", ev[1], ev[2], time.monotonic()))
+                else:
+                    self.ui.put(("grav_tecla", ev[1], time.monotonic()))
+            if len(vistos) > 500:  # a fila do Android guarda só os últimos eventos
+                vistos = {i for i, _ in eventos}
+
     # --- ações (rodam na thread do adb)
 
     def colar(self, enter, atraso_s, resumo, passos=None):
@@ -1471,10 +1567,90 @@ class Adb:
     def _emuladores_adb(self):
         """Emuladores que o adb vê, com o estado: {"emulator-5554": "device" ou "offline"}."""
         saida = self._rodar(["devices"])
-        return dict(l.split("\t")[:2] for l in saida.splitlines()[1:] if l.startswith("emulator-") and "\t" in l)
+        return dict(l.split("\t")[:2] for l in saida.splitlines()[1:]
+                    if (l.startswith("emulator-") or (self.serial_wd and l.startswith(self.serial_wd + "\t")))
+                    and "\t" in l)
+
+    # --- Waydroid (Linux)
+
+    def conectar_waydroid(self, st=None):
+        """Se o Waydroid estiver ligado, conecta o adb nele. Devolve True se ficou conectado."""
+        alvo = wd.serial(st)
+        if not alvo:
+            return False
+        self.serial_wd = alvo
+        try:
+            for l in self._rodar(["devices"], timeout=10).splitlines()[1:]:
+                if l.startswith(alvo + "\t"):
+                    if l.endswith("\tdevice"):
+                        return True
+                    self._rodar(["disconnect", alvo], timeout=10)  # "offline": reconecta do zero
+        except AdbErro:
+            pass
+        ok = wd.conectar(self.caminho, alvo)
+        if ok:
+            self._serial_guardado = (None, 0.0)
+            registrar(f"adb conectado ao Waydroid ({alvo})")
+        return ok
+
+    def vigiar_waydroid(self):
+        """Chamado de tempos em tempos: diz se o Waydroid está ligado e mantém o adb conectado."""
+        st = wd.status()
+        if not wd.ligado(st):
+            return False
+        self.conectar_waydroid(st)
+        # Sessão X11: sem o Weston aberto não há janela; o botão Ligar emulador reabre.
+        return not wd.sessao_x11() or wd.weston_vivo()
+
+    def _ajustar_tela_waydroid(self, serial):
+        """Tela de 1080×2400 (a das gravações), em pé, como no emulador do Windows."""
+        if not self.cfg.get("tela_fixa", True):
+            return
+        larg, alt = wd.TELA
+        for cmd in (["wm", "size", f"{larg}x{alt}"], ["wm", "density", str(wd.DENSIDADE)],
+                    ["settings", "put", "system", "accelerometer_rotation", "0"],
+                    ["settings", "put", "system", "user_rotation", "0"]):
+            try:
+                self._rodar(["-s", serial, "shell", *cmd], timeout=10)
+            except AdbErro as e:
+                registrar(f"Waydroid: não consegui {' '.join(cmd)} ({e})")
+
+    def _ligar_waydroid(self, limite_s=240):
+        st = wd.status()
+        ja_ligado = wd.ligado(st) and (not wd.sessao_x11() or wd.weston_vivo())
+        try:
+            wd.abrir_janela()  # abre a janela; se a sessão estiver desligada, liga também
+        except OSError as e:
+            raise AdbErro(f"Não consegui abrir o Waydroid: {e}")
+        if not ja_ligado:
+            self.avisar("Ligando o Waydroid… pode levar até 1 minuto.")
+        self._serial_guardado = (None, 0.0)
+        limite = time.monotonic() + limite_s
+        while time.monotonic() < limite:
+            st = wd.status()
+            if self.conectar_waydroid(st):
+                try:
+                    if self._rodar(["-s", self.serial_wd, "shell", "getprop", "sys.boot_completed"],
+                                   timeout=10).strip() == "1":
+                        if ja_ligado:
+                            self.ui.put(("emulador", "pronto", "O Waydroid já está ligado."))
+                            return
+                        self._ajustar_tela_waydroid(self.serial_wd)
+                        if not self.cfg.get("waydroid_props") and wd.ajustar_props():
+                            self.cfg["waydroid_props"] = True  # uma vez só; vale a partir da próxima vez
+                            self.ui.put(("salvar",))
+                            registrar("Waydroid: mouse vira toque (fake_touch) a partir da próxima vez")
+                        self._depois_de_ligar("waydroid", self.serial_wd, "Waydroid ligado")
+                        return
+                except AdbErro:
+                    pass  # ainda ligando
+            time.sleep(2)
+        raise AdbErro("O Waydroid demorou demais para ligar. Rode no terminal: waydroid show-full-ui")
 
     def listar_avds(self):
         """(caminho do emulator, [aparelhos virtuais criados no Android Studio])."""
+        if self.waydroid:
+            return "waydroid", ["Waydroid"]
         emu = achar_emulador(self.cfg.get("emulador", ""), self.caminho)
         if not emu:
             raise AdbErro("Não achei o emulador do Android Studio. Instale pelo Android Studio "
@@ -2088,6 +2264,9 @@ class Adb:
     def reinstalar_emulador(self, avd=None):
         self.ui.put(("emulador", "ligando", ""))
         try:
+            if self.waydroid:
+                raise AdbErro("No Waydroid isso é feito pelo terminal: sudo waydroid init -f "
+                              "(apaga tudo). Depois rode o instalador de novo.")
             emu, avds = self.listar_avds()
             self.ui.put(("avds", avds))
             if not avds:
@@ -2135,8 +2314,8 @@ class Adb:
             if os.path.exists(velha):
                 registrar(f"reinstalar emulador: sobrou a pasta antiga {velha}")
             registrar(f"emulador {avd} reinstalado do zero")
-            if avd in self.cfg.get("leve_android", []):  # aparelho zerado: deixa leve de novo
-                self.cfg["leve_android"].remove(avd)
+            # aparelho zerado: deixa leve de novo
+            self.cfg["leve_android"] = [x for x in self.cfg.get("leve_android", []) if x.split("#")[0] != avd]
 
             self.adbkb_ativo = False
             self._ligar_emulador(avd, ["-wipe-data", "-no-snapshot-load"], limite_s=480,
@@ -2166,25 +2345,33 @@ class Adb:
             registrar(f"emulador {avd}: não consegui deixar o config.ini leve ({e})")
 
     def _android_leve(self, avd, serial):
-        """Uma vez por aparelho: desliga as animações e desativa os apps pesados do Google."""
-        if not self.cfg.get("emulador_leve", True) or avd in self.cfg.setdefault("leve_android", []):
+        """Uma vez por aparelho (e de novo quando VERSAO_LEVE sobe): desliga animações, Bluetooth e buscas
+        de rede em segundo plano, e desativa os apps pesados do Google."""
+        marca = f"{avd}#{VERSAO_LEVE}"
+        if not self.cfg.get("emulador_leve", True) or marca in self.cfg.setdefault("leve_android", []):
             return
         self.avisar("Deixando o emulador leve (só desta vez)…")
-        for chave in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        for chave, valor in AJUSTES_LEVES:
             try:
-                self._rodar(["-s", serial, "shell", "settings", "put", "global", chave, "0"])
+                self._rodar(["-s", serial, "shell", "settings", "put", "global", chave, valor])
             except AdbErro:
                 pass
+        try:
+            self._rodar(["-s", serial, "shell", "svc", "bluetooth", "disable"])
+        except AdbErro:
+            pass
         for pacote in APPS_PESADOS:
             try:
                 self._rodar(["-s", serial, "shell", "pm", "disable-user", "--user", "0", pacote], timeout=20)
             except AdbErro:
                 pass  # app não existe nesta imagem
-        self.cfg["leve_android"].append(avd)
+        self.cfg["leve_android"] = [x for x in self.cfg["leve_android"] if x.split("#")[0] != avd] + [marca]
         self.ui.put(("salvar",))
-        registrar(f"emulador {avd}: animações desligadas e apps pesados desativados")
+        registrar(f"emulador {avd}: animações e Bluetooth desligados, apps pesados desativados")
 
     def _ligar_emulador(self, avd, extra_args=(), limite_s=240, aviso=None):
+        if self.waydroid:
+            return self._ligar_waydroid(limite_s)
         try:
             ligados = self._emuladores_adb()
         except AdbErro:
@@ -2232,26 +2419,53 @@ class Adb:
                 prontos = [s for s, estado in self._emuladores_adb().items() if estado == "device"]
                 if prontos and self._rodar(["-s", prontos[0], "shell", "getprop", "sys.boot_completed"],
                                            timeout=10).strip() == "1":
-                    self.adbkb_ativo = False  # aparelho novo: confere o teclado de novo no modo Digitar
-                    self._android_leve(avd, prontos[0])
-                    texto = "Emulador ligado. Toque na caixa de texto do jogo e clique numa mensagem."
-                    app = self.cfg.get("app_ao_ligar")
-                    if app:
-                        tentar = [app] + ([self.TIKTOK] if app == TIKTOK_STUDIO else [])
-                        for i, pacote in enumerate(tentar):
-                            try:
-                                self.abrir_app(pacote)
-                                texto = f"Emulador ligado e {nome_app(pacote)} aberto."
-                                break
-                            except AdbErro as e:
-                                if i == len(tentar) - 1:
-                                    texto = f"Emulador ligado. {e}"
-                    self.ui.put(("emulador", "pronto", texto))
-                    self.buscar_apps()
+                    self._depois_de_ligar(avd, prontos[0])
                     return
             except AdbErro:
                 pass  # ainda ligando
         raise AdbErro("O emulador demorou demais para ligar. Veja se a janela dele abriu.")
+
+    def _depois_de_ligar(self, avd, serial, ligado="Emulador ligado"):
+        """Android acabou de ligar: deixa leve, troca o Android ID e abre o app escolhido."""
+        self.adbkb_ativo = False  # aparelho novo: confere o teclado de novo no modo Digitar
+        self._android_leve(avd, serial)
+        novo_id = self._trocar_android_id(serial)
+        texto = f"{ligado}. Toque na caixa de texto do jogo e clique numa mensagem."
+        app = self.cfg.get("app_ao_ligar")
+        if app:
+            tentar = [app] + ([self.TIKTOK] if app == TIKTOK_STUDIO else [])
+            for i, pacote in enumerate(tentar):
+                try:
+                    self.abrir_app(pacote)
+                    texto = f"{ligado} e {nome_app(pacote)} aberto."
+                    break
+                except AdbErro as e:
+                    if i == len(tentar) - 1:
+                        texto = f"{ligado}. {e}"
+        if novo_id:
+            texto += f" Android ID novo: {novo_id}."
+        elif self.cfg.get("trocar_android_id", True):
+            texto += " (Não consegui trocar o Android ID.)"
+        self.ui.put(("emulador", "pronto", texto))
+        self.buscar_apps()
+
+    def _trocar_android_id(self, serial):
+        """Põe um Android ID novo (16 hex) no emulador. Devolve o ID ou None se falhar."""
+        if not self.cfg.get("trocar_android_id", True):
+            return None
+        novo = secrets.token_hex(8)
+        base = ["-s", serial, "shell"]
+        for cmd in (["settings", "put", "secure", "android_id", novo],
+                    [f"su -c 'settings put secure android_id {novo}'"],
+                    [f"su 0 settings put secure android_id {novo}"]):
+            try:
+                self._rodar(base + cmd, timeout=10)
+                atual = self._rodar(base + ["settings", "get", "secure", "android_id"], timeout=10)
+            except AdbErro:
+                continue
+            if atual.strip().lower() == novo:
+                return novo
+        return None
 
     # --- proxy (IP) do emulador: settings global http_proxy
 
@@ -2675,11 +2889,15 @@ class Painel:
         if self.cfg.get("painel_gravacoes"):
             self.pg = PainelGravacoes(self)
         self.registrar_atalhos()
-        if WINDOWS:
+        if WINDOWS or X11:
             try:
-                self.acoplador = Acoplador()
+                self.acoplador = Acoplador() if WINDOWS else wd.AcopladorX11()
             except Exception:
+                registrar("acoplar indisponível", sys.exc_info())
                 self.acoplador = None
+        self.waydroid_ligado = None
+        if self.adb.waydroid:
+            threading.Thread(target=self.vigiar_waydroid, daemon=True).start()
         if self.cfg["modo"] == "digitar":
             self.adb.agendar(self.adb.ativar_digitar)
         threading.Thread(target=self.adb.buscar_avds, daemon=True).start()
@@ -3327,17 +3545,22 @@ class Painel:
     def registrar_atalhos(self):
         self._atalhos_grav = None  # as gravações podem ter mudado: lê de novo
         self.parar_atalhos()
-        if not WINDOWS or not self.cfg.get("atalhos_globais"):
+        linux = LINUX and wd is not None
+        if not (WINDOWS or linux) or not self.cfg.get("atalhos_globais"):
             return
         lista, vistos = [], set()
         for chave, a in self.todos_atalhos():
-            if a.get("vk") and a["nome"] not in vistos:  # tecla repetida (arquivo mexido à mão): vale a 1ª
+            if (a.get("vk") or linux) and a["nome"] not in vistos:  # tecla repetida (arquivo mexido à mão): vale a 1ª
                 vistos.add(a["nome"])
-                lista.append((chave, a["mod"], a["vk"], a["nome"]))
+                lista.append((chave, a["mod"], a if linux else a["vk"], a["nome"]))
         try:
-            self.atalhos = AtalhosGlobais(self.ui, lista)
+            # Linux: lê o teclado em /dev/input (funciona no Wayland, com o Waydroid em foco)
+            self.atalhos = wd.AtalhosLinux(self.ui, lista) if linux else AtalhosGlobais(self.ui, lista)
         except Exception as e:
-            self.status(f"Atalhos globais indisponíveis: {e}", "erro")
+            if not getattr(self, "_avisou_atalhos", False):  # só uma vez: as teclas ainda valem com o painel em foco
+                self._avisou_atalhos = True
+                registrar(f"atalhos globais indisponíveis: {e}")
+                self.status(f"Teclas só com o painel em foco ({e}).", "erro")
             return
         if self.atalhos.falhas:
             self.status("Teclas em uso por outro programa: " + ", ".join(self.atalhos.falhas), "erro")
@@ -3389,6 +3612,8 @@ class Painel:
                 tem = bool(self.acoplador.emulador([h for _, h in self.janelas_proprias()]))
             except Exception:
                 tem = None
+        elif self.adb.waydroid:
+            tem = self.waydroid_ligado
         if tem != self.tem_emulador:
             if tem is not None and self.tem_emulador is not None:  # ajuda a entender quedas do emulador
                 registrar("janela do emulador apareceu" if tem else "janela do emulador sumiu")
@@ -3396,6 +3621,19 @@ class Painel:
             self.atualizar_botao_ligar()
         self.atualizar_pilula(estado)
         self.root.after(250, self.acompanhar_emulador)
+
+    def vigiar_waydroid(self):
+        """Linux: a cada 3 s vê se o Waydroid está ligado e mantém o adb conectado nele (sozinho)."""
+        while True:
+            try:
+                ligado = self.adb.vigiar_waydroid()
+            except Exception:
+                registrar("ERRO vigiando o Waydroid", sys.exc_info())
+                ligado = None
+            if ligado != self.waydroid_ligado and self.waydroid_ligado is not None:
+                registrar("Waydroid ligou" if ligado else "Waydroid desligou")
+            self.waydroid_ligado = ligado
+            time.sleep(3)
 
     def janelas_proprias(self):
         janelas = [(self.root, int(self.root.wm_frame(), 16))]
@@ -3702,6 +3940,8 @@ class Painel:
         self.root.clipboard_clear()
         self.root.clipboard_append(texto)
         self.root.update()
+        if LINUX and wd:  # o painel roda no XWayland; o Waydroid lê a área de transferência do Wayland
+            wd.copiar_wayland(texto)
 
     def botao_colar(self):
         if self.cfg["modo"] == "digitar":  # jogo que bloqueia colar: digita o que está copiado no PC
@@ -4084,7 +4324,7 @@ class Painel:
                                 fonte=self.fonte(2), padx=8, pady=0)
         engrenagem.pack(side="right")
         self.pilula = None
-        if WINDOWS:
+        if WINDOWS or X11:
             self.pilula = self.botao(cab, "", self.alternar_acoplar, "neutro", fonte=self.fonte(-5),
                                      padx=8, pady=2)
             self.pilula.pack(side="right", padx=(0, 6))
@@ -5315,6 +5555,15 @@ class PainelGravacoes:
         r = secrets.SystemRandom()
         return r.randint(1, 28), r.randint(1, 12), int(time.strftime("%Y")) - r.randint(19, 32)
 
+    MESES_EN = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                "October", "November", "December")
+
+    @classmethod
+    def data_texto(cls, data):
+        """(dia, mês, ano) → "December 4 2001", o padrão da roleta do cadastro (mês em inglês, dia, ano)."""
+        dia, mes, ano = data
+        return f"{cls.MESES_EN[mes - 1]} {dia} {ano}"
+
     def foto_livre(self, depois=None):
         """Próxima foto do banco que ainda não foi usada. Se todas já foram, desenha uma nova
         (com o Pillow), para nenhuma conta repetir a foto de outra."""
@@ -5379,7 +5628,7 @@ class PainelGravacoes:
             self.senhas_visiveis.clear()
         conta.update(email=a["email"], senha=a["senha"], onde=a["onde"])
         if "data" in a["feitos"]:
-            conta["nascimento"] = "{:02d}/{:02d}/{}".format(*a["data"])
+            conta["nascimento"] = self.data_texto(a["data"])
         self.p.salvar()
 
     def assistente_fazer(self, passo):
@@ -5390,7 +5639,7 @@ class PainelGravacoes:
         if passo == "data":
             dia, mes, ano = a["data"]
             self.p.adb.agendar(self.p.adb.por_data, dia, mes, ano, self.cfg.get("avancar_sozinho", True))
-            self.status(f"Pondo a data {dia:02d}/{mes:02d}/{ano}… não mexa no emulador.")
+            self.status(f"Pondo a data {self.data_texto(a['data'])}… não mexa no emulador.")
         elif passo == "email":
             if not a["email"].strip():
                 self.status("Escolha ou escreva o e-mail primeiro.", "erro")
@@ -5540,7 +5789,7 @@ class PainelGravacoes:
         if not atual:
             resumo = {"email": a["email"], "senha": a["senha"] if feito else "", "codigo": a["codigo"],
                       "bio": a["bio"] if feito else "", "foto": a["foto"] if feito else "",
-                      "data": "{:02d}/{:02d}/{}".format(*a["data"])}[chave]
+                      "data": self.data_texto(a["data"])}[chave]
             if resumo:
                 r = tk.Label(corpo, text=resumo, font=p.fonte(-5), bg=t["surface"], fg=t["muted"], anchor="w",
                              justify="left", wraplength=200)
@@ -5551,7 +5800,7 @@ class PainelGravacoes:
             return
         principal, secundario = None, None
         if chave == "data":
-            tk.Label(corpo, text="{:02d}/{:02d}/{}".format(*a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
+            tk.Label(corpo, text=self.data_texto(a["data"]), font=p.fonte(3, "bold"), bg=t["surface"],
                      fg=t["text"], anchor="w").pack(fill="x", pady=(2, 2))
             dica = tk.Label(corpo, text="O painel gira a roleta de dia, mês e ano da tela de aniversário. "
                             "Se não der, ponha esta data à mão.", font=p.fonte(-6), bg=t["surface"],
