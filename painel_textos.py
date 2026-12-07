@@ -1408,17 +1408,17 @@ APPS_PESADOS = (
     "com.google.android.as", "com.google.android.as.oss", "com.google.android.apps.accessibility.voiceaccess",
     "com.google.android.marvin.talkback", "com.google.android.glasses.core", "com.google.android.feedback",
     "com.google.android.tts", "com.google.android.printservice.recommendation", "com.google.android.deskclock",
-    # Play Store: sincroniza o tempo todo e atualizaria o TikTok sozinha, mudando a tela das gravações.
-    # O TikTok é instalado pelo botão ♻ do painel, sem ela.
-    "com.android.vending",
 )
+# Apps que uma versão anterior desligou e precisam ficar ligados: a Play Store (desligada na VERSAO_LEVE 2)
+# fornece serviços que a verificação de segurança do TikTok pode usar; sem ela a página ficou em branco.
+APPS_RELIGAR = ("com.android.vending",)
 # Ajustes globais do Android que tiram trabalho de fundo (Bluetooth e buscas de Wi-Fi/Bluetooth).
 # Só as animações de janela: a de animador (animator_duration_scale) fica ligada; com ela em 0 o TikTok entra
 # em "reduzir movimento" e páginas dele (como a verificação de segurança) podem não abrir.
 AJUSTES_LEVES = (("bluetooth_on", "0"), ("ble_scan_always_enabled", "0"), ("wifi_scan_always_enabled", "0"),
                  ("window_animation_scale", "0"), ("transition_animation_scale", "0"))
 # Sobe quando APPS_PESADOS ou AJUSTES_LEVES mudam: os aparelhos já deixados leves recebem a lista nova.
-VERSAO_LEVE = 2
+VERSAO_LEVE = 3
 
 
 def ajustar_config_ini(caminho, valores):
@@ -2317,8 +2317,8 @@ class Adb:
         else:
             self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
         time.sleep(0.6)
-        if campo.get("password") == "true":
-            return  # senha aparece como pontinhos: não dá para conferir
+        if campo.get("password") == "true" or "@" not in texto:
+            return  # só o e-mail é conferido (senha vira pontinhos; telefone/CEP/CNPJ o app formata sozinho)
         esperado = self._sem_acento(texto)
         for tentativa in range(2):  # emulador lento às vezes perde letras: confere e digita de novo, devagar
             atual = self._texto_perto(campo)
@@ -3814,6 +3814,11 @@ class Adb:
                 self._rodar(["-s", serial, "shell", "pm", "disable-user", "--user", "0", pacote], timeout=20)
             except AdbErro:
                 pass  # app não existe nesta imagem
+        for pacote in APPS_RELIGAR:
+            try:
+                self._rodar(["-s", serial, "shell", "pm", "enable", pacote], timeout=20)
+            except AdbErro:
+                pass
         self.cfg["leve_android"] = [x for x in self.cfg["leve_android"] if x.split("#")[0] != avd] + [marca]
         self.ui.put(("salvar",))
         registrar(f"emulador {avd}: animações e Bluetooth desligados, apps pesados desativados")
@@ -4036,6 +4041,32 @@ class Adb:
 
     falhas_resposta = 0
     mexendo_emulador_ate = 0.0  # ligando/reiniciando de propósito até esse momento: não é travamento
+
+    branca_desde = 0.0  # quando a tela branca do TikTok foi vista (0 = não está)
+
+    def vigiar_tela_branca(self):
+        """Chamado a cada minuto: página do TikTok (SparkActivity) toda em branco há mais de 1 minuto = a
+        verificação de segurança não carregou. Só avisa (não toca em nada)."""
+        try:
+            foco = self._foco()
+        except AdbErro:
+            return
+        if "SparkActivity" not in foco or self.TIKTOK not in foco:
+            self.branca_desde = 0.0
+            return
+        nos = [n for n in self.ler_tela() if n.get("package") == self.TIKTOK]
+        if any(n.get("text") or n.get("content-desc") for n in nos):
+            self.branca_desde = 0.0
+            return
+        if not self.branca_desde:
+            self.branca_desde = time.monotonic()
+            return
+        if time.monotonic() - self.branca_desde >= 50:
+            self.branca_desde = time.monotonic() + 600  # avisa de novo só daqui a ~10 min
+            registrar("tela do TikTok em branco (verificação de segurança) há mais de 1 minuto")
+            self.ui.put(("status", "A tela do TikTok ficou em branco (verificação de segurança que não carregou). "
+                                   "Aperte Voltar no emulador e tente entrar nessa conta pelo botão Pelo Chrome "
+                                   "(aba Contas): no site a verificação abre normal.", True))
 
     def vigiar_travamento(self):
         """Chamado a cada minuto. O emulador ligado que não responde (o Android travou, ou o adb embolou):
@@ -5027,6 +5058,11 @@ class Painel:
                 self.adb.vigiar_travamento()
             except Exception:
                 registrar("ERRO ao conferir se o emulador travou", sys.exc_info())
+            try:
+                if not self.adb.waydroid and self.adb._qemu_rodando():
+                    self.adb.vigiar_tela_branca()
+            except Exception:
+                registrar("ERRO ao conferir a tela branca", sys.exc_info())
             time.sleep(60)
 
     def menu_proxy(self, widget):
@@ -7800,6 +7836,14 @@ class PainelGravacoes:
         if not ex or ex.get("espera") != tipo:
             return
         ex["espera"] = None
+        if (not ok and tipo == "login" and "verificação de segurança" in (detalhe or "") and ex.get("conta")
+                and not ex.get("tentou_chrome")):
+            ex["tentou_chrome"] = True  # plano B: no site a verificação abre normal
+            self.p.entrando_conta = ""
+            self.status("A verificação do TikTok ficou em branco no app: tentando entrar pelo Chrome…", "erro")
+            if self.entrar_pelo_chrome(ex["conta"]):
+                ex["espera"] = "login"
+                return
         if ok:
             self.win.after(3000, lambda: self.rotina_continuar(ex))
         else:
