@@ -5275,9 +5275,8 @@ class Painel:
         gravacao=False: cola direto no campo em foco, sem rodar a gravação em uso.
         campo="email"/"senha"/"codigo"/"bio": procura esse campo na tela, toca nele e cola (sem gravação);
         avancar=True: depois toca em Continue/Next."""
-        if self.pg and self.pg.gravacao:
-            self.status("Termine ou cancele a gravação antes de enviar.", "erro")
-            return
+        if self.pg and (self.pg.gravacao or self.pg.rotina_exec):
+            gravacao = False  # botão do painel no meio de uma gravação: cola direto, sem rodar outra gravação
         resumo = resumo or texto.replace("\n", " ")
         resumo = resumo[:40] + ("…" if len(resumo) > 40 else "")
         self.status("Enviando…")
@@ -6426,10 +6425,11 @@ class PainelGravacoes:
         return " · ".join(x for x in partes if x)
 
     def colar(self, texto, resumo, direto=False):
-        """direto=True: cola no campo em foco sem rodar a gravação em uso (assistente)."""
+        """direto=True: cola no campo em foco sem rodar a gravação em uso (assistente). Gravando ou rodando
+        uma gravação com botões, sempre cola direto (os toques até o campo já estão na gravação)."""
         if not texto:
             return
-        self.p.enviar_texto(texto, resumo, gravacao=not direto)
+        self.p.enviar_texto(texto, resumo, gravacao=not (direto or self.gravacao or self.rotina_exec))
         self.status(f"Colando no emulador: {resumo}")
 
     # --- aba de senhas
