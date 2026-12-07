@@ -2317,6 +2317,38 @@ class Adb:
         else:
             self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
         time.sleep(0.6)
+        if campo.get("password") == "true":
+            return  # senha aparece como pontinhos: não dá para conferir
+        esperado = self._sem_acento(texto)
+        for tentativa in range(2):  # emulador lento às vezes perde letras: confere e digita de novo, devagar
+            atual = self._texto_perto(campo)
+            if atual is None or atual == esperado:
+                return
+            registrar(f"campo ficou com {len(atual)} de {len(esperado)} letras: digitando de novo")
+            self.avisar("O emulador perdeu letras ao digitar: apagando e digitando de novo, mais devagar…")
+            self.shell("input", "touchscreen", "tap", str(campo["x"]), str(campo["y"]))
+            time.sleep(0.4)
+            self.shell("input", "keycombination", "113", "29")  # Ctrl+A
+            self.tecla(67)
+            time.sleep(0.4)
+            for i in range(0, len(esperado), 6):  # em pedaços pequenos
+                self.shell("input", "text", self._texto_shell(esperado[i:i + 6]))
+                time.sleep(0.25 + 0.25 * tentativa)
+            time.sleep(0.8)
+
+    def _texto_perto(self, campo):
+        """Texto do campo de digitar que está no lugar de `campo` (lido de novo da tela), ou None."""
+        try:
+            nos = [n for n in self.ler_tela() if "EditText" in n.get("class", "")]
+        except AdbErro:
+            return None
+        if not nos:
+            return None
+        n = min(nos, key=lambda n: abs(n["x"] - campo["x"]) + abs(n["y"] - campo["y"]))
+        if abs(n["y"] - campo["y"]) > 150:
+            return None
+        texto = n.get("text") or ""
+        return "" if texto == (n.get("hint") or "") else texto
 
     def _tocar_botao_login(self):
         for n in self.ler_tela():
@@ -2530,7 +2562,8 @@ class Adb:
                 time.sleep(6)
             email_feito = False
             tocados = []
-            for _ in range(14):
+            sem_internet = 0
+            for _ in range(24):
                 nos = self.ler_tela()
                 if not any(n.get("package") == self.TIKTOK for n in nos):
                     if self._achar(nos, "use your account for tiktok", "usar sua conta para o tiktok"):
@@ -2557,6 +2590,20 @@ class Adb:
                 if email_campo and not email_feito:
                     self._digitar_no_campo(email_campo, email)
                     email_feito = True
+                    self._tocar_botao_login()
+                    time.sleep(3)
+                    continue
+                if email_feito and self._achar(nos, "no internet connection", "sem conexao com a internet",
+                                               "sem conexao", "network error", "erro de rede", inicio=True):
+                    sem_internet += 1
+                    if sem_internet > 3:
+                        return self.ui.put(("login", False, "o TikTok diz \"No internet connection\" mesmo com a "
+                                                            "internet funcionando. Troque o proxy (ou remova) e "
+                                                            "tente de novo"))
+                    self.avisar(f"O TikTok disse \"sem internet\": esperando e tentando de novo ({sem_internet} de 3)…")
+                    time.sleep(5)
+                    if email_campo:
+                        self._digitar_no_campo(email_campo, email)  # confere o e-mail (pode ter perdido letras)
                     self._tocar_botao_login()
                     time.sleep(3)
                     continue
