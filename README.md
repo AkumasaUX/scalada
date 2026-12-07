@@ -29,6 +29,8 @@ O emulador do Android Studio sincroniza a área de transferência com o PC, ent�
 |---|---|
 | `painel_textos.py` | Painel principal: textos prontos com um clique, mais COLAR / ENTER. |
 | `iniciar_tudo.py` | Abre o painel completo e liga o emulador (vira o `IniciarTudo.exe`). |
+| `waydroid_linux.py` | Só no Linux: Waydroid (ligar, conectar o adb) e teclas globais por `/dev/input`. |
+| `instalador/instalar_linux.sh` | Instalador do Linux (Waydroid, adb, tradução ARM, ícone do painel). |
 | `textos.json` | Criado automaticamente. Guarda os textos e as configurações. |
 
 ## Requisitos
@@ -327,11 +329,51 @@ py -3.14 -m venv .venv-build
 .venv-build\Scripts\python -m PyInstaller --onefile --windowed --name IniciarTudo iniciar_tudo.py
 ```
 
+## Linux com Waydroid (desde 06/12/2026)
+
+O mesmo `painel_textos.py` roda no Linux. Quando o comando `waydroid` existe, o Waydroid faz o papel do emulador.
+Pacote: `python gerar_entrega.py --linux` → `entrega\PainelAcessivel-Linux.zip`. Leva o `.py`, não um executável.
+No Linux, quem instala roda `bash "1 - Instalar.sh"` uma vez. O instalador (`instalador/instalar_linux.sh`) faz:
+pacotes (apt, dnf ou pacman), `waydroid init -s GAPPS`, tradução ARM pelo
+[waydroid_script](https://github.com/casualsnek/waydroid_script) (libhoudini em Intel, libndk em AMD), janela em pé
+(432×960), `persist.waydroid.fake_touch=*` (o clique vira toque), grupo `input`, cópia para `~/PainelAcessivel` e
+ícone no menu e na área de trabalho. Pode rodar de novo, porque não apaga os dados do cliente.
+
+O que muda no painel:
+
+- **Sessão X11 (Linux Mint Cinnamon):** o Waydroid só desenha em Wayland. Por isso o painel abre um Weston
+  numa janela do X11, de 432×960 (em pé) e com o socket `wayland-painel`, e roda o Waydroid dentro dele. Se o
+  Weston for fechado, o botão Ligar emulador volta: o painel desliga a sessão que ficou presa e abre tudo de
+  novo. Numa sessão Wayland, o Waydroid abre direto.
+- **Ligar emulador** abre o Waydroid (`waydroid show-full-ui`). Quando o Android liga, a tela fica em 1080×2400 e
+  420 dpi, travada em pé (`wm size`, para as gravações do Windows servirem; `"tela_fixa": false` desliga). Depois o
+  painel faz o mesmo de sempre: deixa o Android leve e abre o app escolhido.
+- **adb automático:** a cada 3 s o painel lê o `waydroid status` e faz `adb connect <IP>:5555` quando precisa.
+  Isso inclui quando o adb reinicia.
+- **Teclas globais:** lidas direto do teclado em `/dev/input`, então funcionam no Wayland com o Waydroid em foco.
+  Precisa do grupo `input`: depois de instalar, é preciso sair da conta e entrar de novo. A tecla não é "tirada" do
+  jogo (o Android ignora F1–F12). Sem permissão, as teclas só funcionam com o painel em foco, e o painel avisa.
+  Atalhos criados no Windows (`vk`) são convertidos.
+- **Gravar:** o `getevent` não vê o mouse do Waydroid. Então, quando não há tela de toque, o painel lê os toques
+  que o Android recebeu (`dumpsys input`, RecentQueue) 3 vezes por segundo.
+- **Colar:** além do Tk, o texto vai para o `wl-copy`. O Waydroid sincroniza a área de transferência pelo `pyclip`,
+  que o instalador instala.
+- **Acoplar no X11 (Linux Mint):** o painel gruda na lateral da janela do Waydroid (o Weston) do mesmo jeito que
+  no Windows. Usa `AcopladorX11` (`waydroid_linux.py`), que lê `libX11` por `ctypes`: `_NET_CLIENT_LIST`,
+  `_NET_FRAME_EXTENTS` e `_NET_WORKAREA`. Ele também reconhece o emulador do Android Studio no Linux. A pílula
+  Acoplado/Solto e o ⚙ → Acoplar funcionam igual. Numa sessão Wayland não há acoplar (o Wayland não deixa uma
+  janela saber onde está a outra).
+- **Não tem no Linux:** "Desinstalar e reinstalar o emulador" (no Waydroid: `sudo waydroid init -f`).
+
+**Ainda não testado num Linux de verdade** (o desenvolvimento foi no Windows). Os pontos a conferir primeiro são a
+gravação pelo `dumpsys input`, o tamanho da janela e a área de transferência.
+
 ## Emulador mais leve (automático desde 02/12/2026)
 
 Agora o próprio painel faz isso: antes de ligar, ajusta o `config.ini` do aparelho (`CONFIG_LEVE` no
-`painel_textos.py`: câmeras, microfone, GPS e sensores desligados, Quick Boot, 4 GB, 2 núcleos, SwiftShader) e,
-na primeira vez que cada aparelho liga, desliga as animações e desativa os apps da lista `APPS_PESADOS`. A
+`painel_textos.py`: câmeras, microfone, GPS e sensores desligados, Quick Boot, 4 GB, 4 núcleos, SwiftShader) e,
+na primeira vez que cada aparelho liga, desliga animações e Bluetooth e desativa os apps da lista `APPS_PESADOS`
+(inclusive a Play Store, desde 04/12/2026). A
 resolução não muda (as gravações dependem dela). Para desligar: `"emulador_leve": false` no `textos.json`.
 
 ### Histórico (01/12/2026)

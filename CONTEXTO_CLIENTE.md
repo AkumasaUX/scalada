@@ -42,12 +42,16 @@ Arquivos: `painel_textos.py` (tudo), `iniciar_tudo.py` (abre tudo e liga o emula
 
 - **Resolução do emulador fica em 1080×2400 (420 dpi).** As gravações guardam toques em pixels da
   tela. Baixar a resolução deixaria o emulador mais leve, mas estragaria todas as gravações.
-- **Emulador: 4 GB de RAM, 2 núcleos, GPU SwiftShader.** Com 6 GB ele travava ao abrir; com a GPU
-  automática também. O painel força isso ao ligar (`ram_emulador_mb`, `nucleos_emulador`,
+- **Emulador: 4 GB de RAM, 4 núcleos, GPU SwiftShader.** Com 6 GB ele travava ao abrir; com a GPU
+  automática também. Com 2 núcleos ficava lento com o PC quase parado (04/12/2026: passou para 4 se o PC
+  tiver 8 threads ou mais; o painel troca 2 → 4 uma vez, marcando `nucleos_4`). A RAM continua em 4 GB. O painel força isso ao ligar (`ram_emulador_mb`, `nucleos_emulador`,
   `gpu_emulador` no `textos.json`) e ajusta o `config.ini` do aparelho (`CONFIG_LEVE`).
 - **Emulador leve:** câmeras, microfone, GPS e sensores desligados, Quick Boot, sem animação de boot.
-  Na primeira vez que cada aparelho liga, o painel desliga as animações do Android e desativa 12 apps do
-  Google (`APPS_PESADOS`). Desligar com `"emulador_leve": false`.
+  Na primeira vez que cada aparelho liga, o painel desliga as animações, o Bluetooth e as buscas de rede
+  em segundo plano (`AJUSTES_LEVES`) e desativa os apps da lista `APPS_PESADOS`, inclusive a **Play Store**
+  (sincronizava o tempo todo e atualizaria o TikTok sozinha, estragando as gravações). Ao mudar essas listas,
+  suba `VERSAO_LEVE` para os aparelhos já leves receberem a lista nova. Desligar com `"emulador_leve": false`;
+  reativar um app com `adb shell pm enable <pacote>`.
 - **Proxy só HTTP.** O proxy do Android (`settings global http_proxy`) não aceita SOCKS. Proxies grátis
   caem rápido: o botão testa antes de aplicar e baixa listas novas quando nenhum funciona.
 - **Ler a tela leva ~3 s** (é o `uiautomator` do Android). Já está numa chamada só; não dá para baixar
