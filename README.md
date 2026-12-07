@@ -122,6 +122,12 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - **Clicar numa gravação = rodar agora, ao vivo** (igual ao ▶), na velocidade escolhida. "Usar antes das
     mensagens" (rodar antes de cada mensagem) ficou só no botão direito; ao atualizar, a gravação que estava em
     uso foi tirada uma vez, e gravação nova não fica mais em uso sozinha.
+  - **Tela branca depois do código (verificação de segurança do TikTok)**: a Play Store voltou a ficar ligada
+    (a VERSAO_LEVE 3 religa onde a 2 tinha desligado; a verificação pode depender dos serviços dela). Se a tela
+    do TikTok ficar em branco por mais de 1 minuto, o painel avisa: Voltar e entrar pelo botão Pelo Chrome. Numa
+    gravação/fila, se o ▶ Pelo app cair na verificação em branco, o painel tenta sozinho uma vez pelo Chrome.
+  - **Login confere o e-mail**: com o emulador lento o Android perdia letras ("@gmail.c"); o painel lê o campo e
+    digita de novo se faltar algo. "No internet connection" no login: espera e tenta de novo (até 3 vezes).
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A confirmação é no próprio botão (ele vira
     **Sim, apagar N**: clique de novo), sem janelinha do Windows que pode ficar escondida atrás do painel. O
