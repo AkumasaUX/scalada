@@ -98,6 +98,9 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     não fizeram; cada conta que termina ganha **✓ feita** (no botão ⚡ e na lista). Se uma der problema
     (verificação em branco, código que não veio, passo que demora demais), pula para a próxima e no fim diz
     quais deram problema. **■ Parar** para tudo. Contas sem senha guardada ficam de fora.
+  - Cada toque gravado guarda em que app foi feito. No replay, antes de cada toque, se aparecer uma janela por
+    cima que não estava na gravação (escolher conta do Google, pedido de permissão), o painel fecha com Voltar;
+    se o app certo ainda estiver abrindo, espera até 10 s antes de tocar.
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A caixinha **Limpar também as fotos que o
     painel mandou para o celular** apaga a pasta `Pictures/Perfil` do emulador (as fotos de perfil e do CNPJ

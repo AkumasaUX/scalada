@@ -1511,11 +1511,48 @@ class Adb:
             espera = min(max(ms, minimo), max(ESPERA_MAX_MS, minimo))
         self.parar.wait(espera / 1000)  # acorda se pedir para parar
 
+    # Janelas que aparecem por cima sozinhas (escolher conta do Google, permissão…): no replay elas
+    # "roubam" os toques que eram para o app. Se o toque gravado não foi nelas, o replay fecha (Voltar).
+    PACOTES_INTRUSOS = ("com.google.android.gms", "com.android.credentialmanager",
+                        "com.google.android.permissioncontroller", "com.android.permissioncontroller",
+                        "com.google.android.gsf")
+
+    def _app_em_foco(self):
+        try:
+            m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([\w.]+)", self.shell("dumpsys", "window", timeout=8))
+        except AdbErro:
+            return ""
+        return m.group(1) if m else ""
+
+    def _preparar_toque(self, passo):
+        """Antes de um toque do replay: tira janela intrometida e espera o app certo aparecer."""
+        esperado = passo.get("app", "")
+        prazo = time.monotonic() + 10
+        fechou = 0
+        while not self.parar.is_set():
+            app = self._app_em_foco()
+            if not app or app == esperado:
+                return
+            if app in self.PACOTES_INTRUSOS and fechou < 3:
+                registrar(f"replay: fechei uma janela por cima ({app})")
+                self.ui.put(("status", "Apareceu uma janela por cima (Google/permissão): fechei e continuei.",
+                             False))
+                self.tecla(4)
+                fechou += 1
+                self.parar.wait(1.2)
+                continue
+            if not esperado or time.monotonic() > prazo:
+                return  # gravação antiga (sem o app) ou o app não veio: toca assim mesmo
+            self.parar.wait(0.7)  # o app ainda está abrindo
+
     def _executar(self, passos, esperar_primeiro):
         passos = [p for p in passos if "acao" not in p]  # botões do painel: quem faz é o painel
         for n, passo in enumerate(passos):
             if n or esperar_primeiro:
                 self._esperar(passo)
+            if self.parar.is_set():
+                return
+            self._preparar_toque(passo)
             if self.parar.is_set():
                 return
             if "tecla" in passo:
@@ -1638,6 +1675,7 @@ class Adb:
                     ultimas = {}
                 pos = {d: dict(ultimas.get(d, {"X": None, "Y": None})) for d in telas}
                 encostou = set()
+                app_do_toque = ""
                 try:
                     for linha in proc.stdout:
                         if not avisou:  # o getevent respondeu: já está escutando a tela
@@ -1659,6 +1697,8 @@ class Adb:
                         if codigo in ("ABS_MT_POSITION_X", "ABS_MT_POSITION_Y"):
                             pos[dev][codigo[-1]] = int(valor, 16)
                         elif codigo == "ABS_MT_TRACKING_ID" and valor != "ffffffff":
+                            if dev not in encostou:  # em que app o dedo encostou (antes do toque fazer efeito)
+                                app_do_toque = self._app_em_foco()
                             encostou.add(dev)
                         elif codigo == "SYN_REPORT" and dev in encostou:
                             encostou.discard(dev)
@@ -1671,7 +1711,7 @@ class Adb:
                             # ...girada para a orientação atual, que é a que o "input tap" usa.
                             x, y = {0: (nx, ny), 1: (ny, larg - 1 - nx), 2: (larg - 1 - nx, alt - 1 - ny),
                                     3: (alt - 1 - ny, nx)}[rot[0]]
-                            self.ui.put(("grav_toque", x, y, time.monotonic()))
+                            self.ui.put(("grav_toque", x, y, time.monotonic(), app_do_toque))
                 finally:
                     proc.kill()
             if parar.is_set():
@@ -5929,7 +5969,10 @@ class PainelGravacoes:
             self.construir()
             self.mostrar_gravacao()
         elif tipo == "grav_toque":
-            self.gravou({"x": msg[1], "y": msg[2]}, msg[3])
+            passo = {"x": msg[1], "y": msg[2]}
+            if len(msg) > 4 and msg[4]:
+                passo["app"] = msg[4]
+            self.gravou(passo, msg[3])
         elif tipo == "grav_tecla":
             self.gravou({"tecla": msg[1]}, msg[2])
         elif tipo == "grav_erro":
