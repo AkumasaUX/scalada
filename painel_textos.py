@@ -763,7 +763,10 @@ NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo Chrome", "col
               "colar_senha": "Colar senha", "gerenciador": "⇄ Gerenciador", "colar_codigo": "Colar código",
               "colar_texto": "Colar texto", "gerar_senha": "Gerar senha", "colar_senha_nova": "Colar senha nova",
               "bio_sortear": "Sortear bio", "bio": "Colar bio", "foto": "Mandar foto",
-              "empresa_preencher": "✎ Preencher empresa", "empresa_galeria": "Imagem do CNPJ"}
+              "empresa_preencher": "✎ Preencher empresa", "empresa_galeria": "Imagem do CNPJ",
+              "proxy": "Trocar proxy", "proxy_remover": "Remover proxy", "limpar_apps": "♻ Limpar app",
+              "reinstalar_apps": "♻ Reinstalar app", "mensagem": "Mensagem", "botao_colar": "Colar",
+              "botao_enter": "Enter", "curtir": "Curtir automático"}
 ACOES_DA_CONTA = ("entrar_app", "entrar_chrome", "colar_email", "colar_senha")  # precisam de uma conta
 
 
@@ -782,7 +785,7 @@ def passo_valido(p):
 def dividir_passos(passos):
     """Separa os passos de antes e de depois do ponto onde o texto entra."""
     passos = passos or []
-    i = next((n for n, p in enumerate(passos) if p.get("texto")), len(passos))
+    i = next((n for n, p in enumerate(passos) if p.get("texto") is True), len(passos))
     return passos[:i], passos[i + 1:]
 
 
@@ -790,7 +793,7 @@ def descrever_passos(passos):
     nomes = {4: "Voltar", 3: "Início", 187: "Apps recentes"}
     partes = []
     for p in passos:
-        if p.get("texto"):
+        if p.get("texto") is True:
             partes.append("TEXTO")
         elif "acao" in p:
             partes.append(NOMES_ACAO[p["acao"]])
@@ -838,7 +841,7 @@ def ler_gravacao(caminho):
     if not (isinstance(passos, list) and all(passo_valido(p) for p in passos)
             and any("x" in p or "tecla" in p or "acao" in p for p in passos)):
         raise ValueError("não é uma gravação de passos")
-    if not any(p.get("texto") for p in passos):
+    if not any(p.get("texto") is True for p in passos):
         passos.append({"texto": True})
     extra = dados if isinstance(dados, dict) else {}
     atalho = extra.get("atalho")
@@ -946,7 +949,7 @@ def carregar():
         cfg["usar_passos"] = bool(tocar)
     passos = cfg.get("passos")
     cfg["passos"] = [p for p in passos if passo_valido(p)] if isinstance(passos, list) else []
-    if cfg["passos"] and not any(p.get("texto") for p in cfg["passos"]):
+    if cfg["passos"] and not any(p.get("texto") is True for p in cfg["passos"]):
         cfg["passos"].append({"texto": True})
     a = cfg.get("gravacao_ativa")
     if not (isinstance(a, list) and len(a) == 2 and all(isinstance(x, str) and x for x in a)):
@@ -1593,7 +1596,7 @@ class Adb:
         """Replay da gravação inteira, sem enviar texto."""
         self.parar.clear()
         try:
-            self._executar([p for p in passos if not p.get("texto")], esperar_primeiro=False)
+            self._executar([p for p in passos if p.get("texto") is not True], esperar_primeiro=False)
         finally:
             self.ui.put(("replay_fim", self.parar.is_set()))
 
@@ -4160,6 +4163,10 @@ class Painel:
         self.entrando_desde = 0.0
         self.assist = None  # assistente de criar conta (fica aqui para sobreviver se o painel da direita fechar)
         self.migrar_passos_antigos()
+        if not self.cfg.get("ativa_revisada"):
+            self.cfg["gravacao_ativa"] = None
+            self.cfg["ativa_revisada"] = True
+            self.salvar()
         self.conferir_acoes()
         if self.cfg.get("email_token"):
             self.conectar_email()
@@ -4218,7 +4225,7 @@ class Painel:
                     self.status(msg[1], "erro" if msg[2] else "info")
                 elif msg[0] == "tarefa_falhou":  # a gravação rodando não fica esperando para sempre
                     ex = self.pg.rotina_exec if self.pg else None
-                    if ex and ex.get("espera") in ("login", "gerenciador", "empresa_form", "toques"):
+                    if ex and ex.get("espera") in ("login", "gerenciador", "empresa_form", "toques", "apps"):
                         self.pg.rotina_evento(ex["espera"], False, msg[1].rstrip("."))
                 elif msg[0] == "enviado":
                     self.status(f"Enviado: {msg[1]}", "ok")
@@ -4285,6 +4292,8 @@ class Painel:
                 elif msg[0] == "apps_resetados":
                     self.resetando = False
                     _, feitos, reinstalar = msg
+                    if self.pg:
+                        self.pg.rotina_evento("apps", bool(feitos), "não consegui limpar/reinstalar o app")
                     if feitos:
                         self.status(" e ".join(feitos) + (" reinstalado(s) do zero." if reinstalar
                                                           else ": dados e cache limpos."), "ok")
@@ -4525,9 +4534,8 @@ class Painel:
                 self.mostrar_gravacoes()
             self.pg.assistente_tecla()
             return
-        if self.pg and self.pg.gravacao:
-            self.status("Termine ou cancele a gravação antes.", "erro")
-            return
+        if acao == "curtir":
+            self.anotar("curtir", ligar=not self.auto_id)
         if acao == "codigo":
             a = self.pg.assist if self.pg else None
             achado = self.ultimo_codigo(a["email"] if a and a.get("email") else None)
@@ -4738,16 +4746,30 @@ class Painel:
 
     # --- proxy (IP) do emulador
 
+    def anotar(self, acao, **dados):
+        """Botão deste painel clicado enquanto grava: entra na gravação (o replay faz igual)."""
+        if self.pg:
+            self.pg.rotina_anotar(acao, **dados)
+
+    def gravando_ou_rodando(self):
+        return bool(self.pg and (self.pg.gravacao or self.pg.rotina_exec))
+
+    def remover_proxy_botao(self):
+        self.anotar("proxy_remover")
+        self.adb.agendar(self.adb.remover_proxy)
+
     def trocar_proxy(self, aleatorio=False, renovar=False, baixar=False):
         if self.trocando_proxy:
             self.status("Já estou trocando o proxy. Espere terminar.", "erro")
-            return
+            return False
+        self.anotar("proxy", aleatorio=aleatorio, renovar=renovar, baixar=baixar)
         self.trocando_proxy = True
         self.atualizar_botao_proxy()
         self.status("Baixando proxies grátis da internet…" if baixar else "Trocando o proxy do emulador…")
         threading.Thread(target=self.adb.trocar_proxy, daemon=True,
                          args=(list(self.cfg["proxies"]), self.cfg["proxy_atual"], aleatorio, renovar,
                                baixar)).start()
+        return True
 
     def _vigiar_proxy(self):
         """Thread: a cada minuto confere se o proxy do emulador ainda funciona (tira se morreu)."""
@@ -4774,7 +4796,7 @@ class Painel:
         m.add_separator()
         m.add_command(label="Ver o proxy do emulador", command=lambda: self.adb.agendar(self.adb.ver_proxy))
         m.add_command(label="Remover proxy (voltar ao IP normal)",
-                      command=lambda: self.adb.agendar(self.adb.remover_proxy))
+                      command=self.remover_proxy_botao)
         m.add_separator()
         caminho = arquivo_proxies()
         m.add_command(label=f"Abrir o {ARQ_PROXIES}" + ("" if caminho else "  (não encontrado)"),
@@ -4921,6 +4943,9 @@ class Painel:
     def receber_proxy(self, msg):
         if msg[1] in ("ok", "falhou"):
             self.trocando_proxy = False
+            if self.pg:  # gravação rodando esperando o proxy
+                self.root.after(0, lambda: self.pg.rotina_evento(
+                    "proxy", msg[1] == "ok", msg[2] if msg[1] == "falhou" else ""))
         if msg[1] == "ok":
             _, _, proxy, ip, lista = msg
             self.cfg["proxies"], self.cfg["proxy_atual"] = lista, proxy
@@ -4981,10 +5006,11 @@ class Painel:
         self.status("Reinstalando o emulador…")
         self.adb.agendar(self.adb.reinstalar_emulador, avd or None)
 
-    def resetar(self, pacotes, reinstalar):
+    def resetar(self, pacotes, reinstalar, confirmar=True):
+        """confirmar=False: replay de uma gravação (a pessoa já confirmou quando gravou)."""
         if self.resetando:
             self.status("Espere terminar a limpeza/instalação que está rodando.", "erro")
-            return
+            return False
         nomes = " e ".join(nome_app(p) for p in pacotes)
         if reinstalar:
             pergunta = (f"Desinstalar e reinstalar {nomes}?\n\nApaga tudo do app no emulador (a conta sai) e "
@@ -4992,13 +5018,15 @@ class Painel:
                         "reinicia sozinho para limpar. Leva uns minutos: não mexa no emulador.")
         else:
             pergunta = f"Limpar dados e cache de {nomes}?\n\nA conta sai e o app volta como recém-instalado."
-        if not messagebox.askyesno("Limpar / reinstalar", pergunta, parent=self.root):
-            return
+        if confirmar and not messagebox.askyesno("Limpar / reinstalar", pergunta, parent=self.root):
+            return False
+        self.anotar("reinstalar_apps" if reinstalar else "limpar_apps", pacotes=list(pacotes))
         if self.auto_id:  # sem curtir no meio da reinstalação
             self.parar_curtir_auto()
         self.resetando = True
         self.status("Começando…")
         self.adb.agendar(self.adb.resetar_apps, tuple(pacotes), reinstalar)
+        return True
 
     def abrir_pasta_apps(self):
         os.makedirs(PASTA_APPS, exist_ok=True)
@@ -5384,10 +5412,8 @@ class Painel:
             self.enviar(i)
 
     def enviar(self, i):
-        if self.pg and self.pg.gravacao:
-            self.status("Termine ou cancele a gravação antes de enviar.", "erro")
-            return
         item = self.textos[i]
+        self.anotar("mensagem", texto=item["texto"], enter=bool(item.get("enter")))
         self.piscar(i)
         self.enviar_texto(expandir(item["texto"]), enter=item.get("enter", False))
 
@@ -5407,12 +5433,14 @@ class Painel:
                 return
             self.enviar_texto(texto)
             return
-        passos = self.passos_ativos()
+        self.anotar("botao_colar")
+        passos = None if self.gravando_ou_rodando() else self.passos_ativos()
         self.adb.agendar(lambda: (self.adb.parar.clear(), self.adb.antes_do_texto(passos),
                                   self.adb.tecla(KEYCODE_PASTE),
                                   self.adb.avisar("Colar enviado.")))
 
     def botao_enter(self):
+        self.anotar("botao_enter")
         self.adb.agendar(lambda: (self.adb.tecla(KEYCODE_ENTER), self.adb.avisar("Enter enviado.")))
 
     # --- opções
@@ -6122,7 +6150,7 @@ class PainelGravacoes:
             self.status("Gravando. Grava os toques no emulador e também os botões do painel (▶ Pelo app, "
                         "Pelo Chrome, ⇄ Gerenciador…): pode trocar de aba. No fim, clique em Concluir.")
         else:
-            dica = ("Continue ou clique em Concluir." if any(p.get("texto") or "acao" in p for p in g.passos)
+            dica = ("Continue ou clique em Concluir." if any(p.get("texto") is True or "acao" in p for p in g.passos)
                     else "Na caixa de texto, clique em \"Texto aqui\" (ou continue e clique em Concluir).")
             self.status(f"{descrever_passos(g.passos)}\n{dica}")
 
@@ -6141,7 +6169,7 @@ class PainelGravacoes:
         g = self.gravacao
         if not g:
             return
-        if any(p.get("texto") for p in g.passos):
+        if any(p.get("texto") is True for p in g.passos):
             self.status("O ponto do texto já foi marcado. Continue ou clique em Concluir.", "erro")
             return
         g.passos.append({"texto": True})
@@ -6165,7 +6193,7 @@ class PainelGravacoes:
                         "erro")
             return
         com_conta = any(p.get("acao") in ACOES_DA_CONTA for p in passos)
-        if not any(p.get("texto") for p in passos) and not any("acao" in p for p in passos):
+        if not any(p.get("texto") is True for p in passos) and not any("acao" in p for p in passos):
             passos.append({"texto": True})  # sem marcar: o texto entra depois do último toque
         self.parar_gravacao()
         self.construir()
@@ -6186,10 +6214,9 @@ class PainelGravacoes:
                 self.mudou()
                 return self.status(f"{nome} salva: {descrever_passos(passos)}. Em cada conta (aba Contas) "
                                    f"aparece o botão ⚡ {nome}, que faz tudo com aquela conta.", "ok")
-            self.cfg["gravacao_ativa"] = [pasta, nome]
             self.p.salvar()
             self.mudou()
-            self.status(f"{nome} salva em {pasta} e em uso: {descrever_passos(passos)}.", "ok")
+            self.status(f"{nome} salva em {pasta}: {descrever_passos(passos)}. Clique nela para rodar.", "ok")
 
         self.pedir_nome("Salvar gravação", "Nome da gravação", nome_livre(self.pasta_sel, "Gravação"),
                         aceitar, pastas=pastas, pasta_inicial=self.pasta_sel, txt_cancelar="Descartar",
@@ -7170,7 +7197,7 @@ class PainelGravacoes:
             return
         partes = []  # ("toques", [passos]) ou ("acao", passo)
         for x in passos:
-            if x.get("texto"):
+            if x.get("texto") is True:
                 continue
             if "acao" in x:
                 partes.append(("acao", x))
@@ -7209,7 +7236,8 @@ class PainelGravacoes:
                 self.conta_terminou(ex, False, f"não deu para fazer {NOMES_ACAO[passo['acao']]}")
             elif isinstance(espera, str):
                 ex["espera"] = espera
-                limite = {"login": 1200, "gerenciador": 1500, "empresa_form": 300}.get(espera)
+                limite = {"login": 1200, "gerenciador": 1500, "empresa_form": 300, "proxy": 900,
+                          "apps": 2400}.get(espera)
                 if limite:  # se o aviso de "terminou" nunca vier, não fica parado para sempre
                     i = ex["i"]
                     self.win.after(limite * 1000, lambda: self.rotina_exec is ex and ex["i"] == i
@@ -7417,6 +7445,30 @@ class PainelGravacoes:
                 return None
             self.enviar_foto(passo["nome"], lbl)
             return 6
+        if acao == "proxy":
+            ok = self.p.trocar_proxy(aleatorio=passo.get("aleatorio", False), renovar=passo.get("renovar", False),
+                                     baixar=passo.get("baixar", False))
+            return "proxy" if ok else None
+        if acao == "proxy_remover":
+            self.p.remover_proxy_botao()
+            return 4
+        if acao in ("limpar_apps", "reinstalar_apps"):
+            pacotes = tuple(x for x in passo.get("pacotes") or APPS_RESET if x in APPS_RESET) or APPS_RESET
+            ok = self.p.resetar(pacotes, acao == "reinstalar_apps", confirmar=False)
+            return "apps" if ok else None
+        if acao == "mensagem":
+            self.p.enviar_texto(expandir(passo.get("texto", "")), enter=passo.get("enter", False), gravacao=False)
+            return 3
+        if acao == "botao_colar":
+            self.p.botao_colar()
+            return 2
+        if acao == "botao_enter":
+            self.p.botao_enter()
+            return 2
+        if acao == "curtir":
+            if bool(passo.get("ligar", True)) != bool(self.p.auto_id):
+                self.p.acionar_acao("curtir")
+            return 3
         if acao in ("empresa_preencher", "empresa_galeria", "gerenciador"):
             i = self._empresa_por_cnpj(passo.get("cnpj", ""))
             if i is None:
@@ -9313,7 +9365,7 @@ class PainelGravacoes:
         for w in superficie:
             w.bind("<Enter>", lambda e: pintar(t["hover"]))
             w.bind("<Leave>", sair)
-            w.bind("<Button-1>", lambda e: self.usar(pasta, nome))
+            w.bind("<Button-1>", lambda e: self.repetir(pasta, nome))  # clique = roda agora, ao vivo
             w.bind("<Button-3>", lambda e: self.menu_gravacao(e, pasta, nome))
             w.bind("<Button-2>", lambda e: self.menu_gravacao(e, pasta, nome))
 
@@ -9356,7 +9408,8 @@ class PainelGravacoes:
                 self.faixa_rotina()
             return construtores[aba]()
         ativa = self.cfg.get("gravacao_ativa")
-        sub = f"Em uso: {ativa[1]}" if ativa else "Nenhuma em uso: clique numa para usar"
+        sub = (f"Em uso antes das mensagens: {ativa[1]} (botão direito → Parar de usar)" if ativa
+               else "Clique numa gravação para ela rodar agora no emulador.")
         self.lbl_sub = tk.Label(w, text=sub, font=p.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w",
                                 justify="left", wraplength=240)
         self.lbl_sub.pack(fill="x", padx=14, pady=(2, 10))
@@ -9416,8 +9469,8 @@ class PainelGravacoes:
             if pasta not in self.cfg["pastas_fechadas"]:
                 for nome in nomes:
                     self.linha_gravacao(lista, pasta, nome)
-        tk.Label(lista, text="Clique: usar antes das mensagens · ▶ replay · botão direito: tecla de atalho, "
-                 "renomear, mover, duplicar, apagar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
+        tk.Label(lista, text="Clique ou ▶: roda agora, ao vivo · botão direito: usar antes das mensagens, tecla "
+                 "de atalho, renomear, mover, duplicar, apagar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
                  justify="left", wraplength=240).pack(fill="x", pady=(8, 8))
         self.status(self.status_txt, self.status_tipo)
 
