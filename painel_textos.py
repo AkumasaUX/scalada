@@ -191,7 +191,14 @@ CONFIG_PADRAO = {
     # Akmgen no emulador do Android Studio (pasta akmgen/). No Waydroid quem faz isto são os scripts .sh
     # (as opções akmgen_* acima), por isso as chaves são outras.
     "emu_aparelho_novo": False,  # ao ligar, dar identidade nova ao celular (modelo, nº de série, Android ID)
-    "emu_marca": "",            # marca do aparelho sorteado ("" = qualquer uma: samsung, google, xiaomi…)
+    "emu_marca": "",            # marca do aparelho sorteado ("" = Samsung ou Pixel; "todas" = qualquer uma)
+    # 📱 Modelo fixo de Samsung/Pixel também na imagem com Play Store (akmgen/ramdisk.py): entra antes de o
+    # Android subir, e é o mesmo a cada vez que liga (trocar = boot a frio, uns 2-3 minutos).
+    "emu_modelo_fixo": True,
+    "emu_perfil": "",           # aparelho em uso (nome em akmgen.PERFIS); "" = sorteia um na próxima vez
+    "emu_serial_aparelho": "",  # número de série desse aparelho (fixo junto com ele)
+    "emu_perfil_boot": "",      # "aparelho|série" com que o emulador ligou por último ("" = o modelo original)
+    "vsync_emulador": 30,       # quadros por segundo da tela do emulador (0 = os 60 padrão); menos = mais leve
     "emu_aparelho_ultimo": "",  # último aparelho sorteado, para não repetir dois seguidos
     "emu_bateria": True,        # bateria simulada (sem isso o celular fica em 100%, na tomada, para sempre)
     "emu_acelerometro": True,   # acelerômetro com tremida de mão (sem isso fica parado, coisa de emulador)
@@ -1123,6 +1130,8 @@ def carregar():
         cfg["bios"] = None
     proxies = cfg.get("proxies")
     cfg["proxies"] = [p for p in proxies if isinstance(p, str) and p] if isinstance(proxies, list) else []
+    fixos = proxies_fixos()  # os fixos vêm primeiro e voltam mesmo se alguém tirou do textos.json
+    cfg["proxies"] = fixos + [p for p in cfg["proxies"] if p not in fixos]
     if not isinstance(cfg.get("proxy_atual"), str):
         cfg["proxy_atual"] = ""
     if not cfg.get("nucleos_4"):  # uma vez só: 2 núcleos deixavam o emulador lento com o PC sobrando
@@ -1240,6 +1249,21 @@ def arquivo_proxies():
         if os.path.isfile(caminho):
             return caminho
     return None
+
+
+ARQ_PROXIES_FIXOS = "proxies_fixos.txt"  # os proxies próprios (pagos): sempre na aba Proxies, não saem da lista
+
+
+def proxies_fixos():
+    """Proxies do proxies_fixos.txt (ao lado do painel ou na pasta de cima), na ordem do arquivo."""
+    for pasta in (PASTA, os.path.dirname(PASTA)):
+        caminho = os.path.join(pasta, ARQ_PROXIES_FIXOS)
+        try:
+            with open(caminho, encoding="utf-8-sig", errors="ignore") as f:
+                return list(dict.fromkeys(p for p in map(proxy_http, f) if p))
+        except OSError:
+            continue
+    return []
 
 
 def ler_lista_proxies():
@@ -1905,6 +1929,12 @@ APPS_PESADOS = (
     "com.google.android.as", "com.google.android.as.oss", "com.google.android.apps.accessibility.voiceaccess",
     "com.google.android.marvin.talkback", "com.google.android.glasses.core", "com.google.android.feedback",
     "com.google.android.tts", "com.google.android.printservice.recommendation", "com.google.android.deskclock",
+    # desde 07/12/2026: abriam sozinhos ao ligar (Fotos, Telefone) e a memória do Android ficava quase cheia
+    # (143 MB livres de 4 GB, o kcompactd gastando quase um núcleo). O Chrome fica: é o plano B da verificação.
+    "com.google.android.apps.photos", "com.google.android.dialer", "com.google.android.contacts",
+    "com.google.android.healthconnect.controller", "com.google.android.settings.intelligence",
+    "com.google.android.accessibility.switchaccess", "com.google.android.apps.wallpaper",
+    "com.google.android.markup",
 )
 # Apps que uma versão anterior desligou e precisam ficar ligados: a Play Store (desligada na VERSAO_LEVE 2)
 # fornece serviços que a verificação de segurança do TikTok pode usar; sem ela a página ficou em branco.
@@ -1914,9 +1944,11 @@ APPS_RELIGAR = ("com.android.vending",)
 # em "reduzir movimento" e páginas dele (como a verificação de segurança) podem não abrir.
 AJUSTES_LEVES = (("bluetooth_on", "0"), ("ble_scan_always_enabled", "0"), ("wifi_scan_always_enabled", "0"),
                  ("window_animation_scale", "0"), ("transition_animation_scale", "0"),
-                 ("animator_duration_scale", "0"), ("activity_manager_constants", "max_cached_processes=8"))
+                 ("animator_duration_scale", "0"), ("activity_manager_constants", "max_cached_processes=8"),
+                 # dados móveis ligados junto com o Wi-Fi e sugestões de redes: trabalho de rede à toa
+                 ("mobile_data_always_on", "0"), ("network_recommendations_enabled", "0"))
 # Sobe quando APPS_PESADOS ou AJUSTES_LEVES mudam: os aparelhos já deixados leves recebem a lista nova.
-VERSAO_LEVE = 4
+VERSAO_LEVE = 5
 
 
 def ajustar_config_ini(caminho, valores):
@@ -4428,11 +4460,85 @@ class Adb:
     # --- Akmgen no emulador do Android Studio (pasta akmgen/): aparelho novo e bateria simulada.
     # No Waydroid quem faz isto são os scripts .sh (_akmgen_antes / _akmgen_depois).
 
+    def _modelo_ativo(self):
+        """O 📱 modelo fixo (ramdisk) vale aqui? Só no emulador do Android Studio, com a pasta akmgen/."""
+        return bool(akmgen) and not self.waydroid and self.cfg.get("emu_modelo_fixo", True)
+
+    def _sortear_aparelho(self):
+        """Escolhe outro Samsung/Pixel (ou a marca do ⚙) com número de série novo e guarda no textos.json."""
+        anterior = self.cfg.get("emu_perfil") or self.cfg.get("emu_aparelho_ultimo") or ""
+        try:
+            nome, perfil = akmgen.fingerprint.escolher_perfil(self.cfg.get("emu_marca") or "", anterior)
+        except akmgen.AkmgenErro:  # marca que não existe mais na lista: volta ao padrão
+            nome, perfil = akmgen.fingerprint.escolher_perfil("", anterior)
+        self.cfg.update(emu_perfil=nome, emu_aparelho_ultimo=nome,
+                        emu_serial_aparelho=akmgen.fingerprint.gerar_serial())
+        self.ui.put(("salvar",))
+        registrar(f"Akmgen: aparelho sorteado -> {perfil['manufacturer']} {perfil['model']}")
+        return nome, perfil
+
+    def _modelo_fixo(self, avd, emu):
+        """(argumentos do emulador, "aparelho|série") do 📱 modelo fixo (akmgen/ramdisk.py).
+        ([], "") se estiver desligado ou se a imagem não servir: aí liga com o modelo original."""
+        self.modelo_no_boot = False
+        if not self._modelo_ativo():
+            return [], ""
+        pasta = self.pasta_avd(avd)
+        if not pasta:
+            return [], ""
+        if self.cfg.get("emu_perfil") not in akmgen.PERFIS or self.cfg.get("emu_aparelho_novo"):
+            self._sortear_aparelho()
+            self.modelo_no_boot = bool(self.cfg.get("emu_aparelho_novo"))
+        nome = self.cfg["emu_perfil"]
+        serial = self.cfg.get("emu_serial_aparelho") or ""
+        if not serial:
+            serial = self.cfg["emu_serial_aparelho"] = akmgen.fingerprint.gerar_serial()
+            self.ui.put(("salvar",))
+        sdk = os.path.dirname(os.path.dirname(os.path.abspath(emu)))  # <sdk>\emulator\emulator.exe
+        try:
+            imagem = akmgen.ramdisk.pasta_imagem(pasta, sdk)
+            release = (akmgen.ramdisk.release_da_imagem(imagem) if imagem else "") or akmgen.PERFIS[nome]["release"]
+            props, _, _ = akmgen.fingerprint.props_do_perfil(akmgen.PERFIS[nome], release, serial)
+            args = akmgen.ramdisk.preparar(pasta, sdk, props)
+        except (akmgen.ramdisk.RamdiskErro, OSError, ValueError, IndexError) as e:
+            registrar(f"emulador {avd}: modelo fixo não deu, liga com o original ({e})")
+            return [], ""
+        return args, f"{nome}|{serial}"
+
+    def _numero_novo(self, serial):
+        """Número de telefone novo pelo console do emulador. Devolve o número ("" se não deu)."""
+        numero = akmgen.fingerprint.trocar_numero(serial)
+        if numero:
+            registrar(f"Akmgen: número novo {akmgen.fingerprint.mostra_numero(numero)}")
+        return numero
+
+    def trocar_modelo(self):
+        """📱 Trocar o aparelho agora: sorteia outro Samsung/Pixel e religa o emulador a frio com ele."""
+        if not self._modelo_ativo():
+            return self.aparelho_novo()  # Waydroid / modelo fixo desligado: o jeito antigo (setprop com root)
+        self.ui.put(("emulador", "ligando", ""))
+        try:
+            _, perfil = self._sortear_aparelho()
+            modelo = f"{perfil['manufacturer'].capitalize()} {perfil['model']}"
+            self.avisar(f"📱 Trocando para {modelo}: desligando o emulador…")
+            self.desligar_emuladores()
+            self._ligar_emulador(None, limite_s=480, aviso=f"📱 Ligando como {modelo}… com aparelho novo "
+                                                           "o Android demora uns 2-3 minutos para subir.")
+            serial = self._serial(novo=True)
+            numero = self._numero_novo(serial)
+            self.avisar(f"📱 Agora o celular é um {modelo}"
+                        + (f", número {akmgen.fingerprint.mostra_numero(numero)}." if numero else "."))
+            self.ui.put(("aparelho_novo", {"modelo": perfil["model"]}))
+        except AdbErro as e:
+            self.ui.put(("emulador", "falhou", str(e)))
+
     def _akmgen_emulador(self, serial):
         """Celular acabou de ligar: identidade nova (se o ⚙ pedir) e bateria simulada."""
         if not akmgen or self.waydroid:
             return
-        if self.cfg.get("emu_aparelho_novo"):
+        if self.cfg.get("emu_aparelho_novo") and getattr(self, "modelo_no_boot", False):
+            self._numero_novo(serial)  # o modelo novo já entrou no boot (ramdisk): falta só o número
+        elif self.cfg.get("emu_aparelho_novo"):
             try:
                 self.aparelho_novo(serial, avisar_fim=False)
             except AdbErro as e:
@@ -4551,6 +4657,9 @@ class Adb:
             if faltando:  # confere de novo aqui: a pasta pode ter mudado depois da pergunta
                 raise AdbErro("Não achei o instalador de " + " e ".join(faltando) + ". Ponha o .apk/.xapk na "
                               "pasta apps antes: depois de zerar, a Play Store fica sem conta.")
+            modelo_junto = self._modelo_ativo()
+            if modelo_junto:  # já vai ligar a frio: o modelo novo entra no mesmo boot
+                self._sortear_aparelho()
             self.reinstalar_emulador(avd)  # avisa ("emulador", "pronto"/"falhou") sozinho
             try:
                 serial = self._serial(novo=True)
@@ -4559,7 +4668,10 @@ class Adb:
                 ligou = False
             if ligou:
                 registrar("aparelho novo de verdade: emulador zerado, reinstalando o TikTok e o Studio")
-                if akmgen and not self.cfg.get("emu_aparelho_novo"):  # ligado no ⚙, isso já rodou ao ligar
+                if modelo_junto:
+                    if not self.cfg.get("emu_aparelho_novo"):  # ligado no ⚙, isso já rodou ao ligar
+                        self._numero_novo(serial)
+                elif akmgen and not self.cfg.get("emu_aparelho_novo"):  # ligado no ⚙, isso já rodou ao ligar
                     try:
                         self.aparelho_novo(serial, avisar_fim=False)  # número novo (e modelo, se a imagem deixar)
                     except AdbErro as e:
@@ -4591,6 +4703,14 @@ class Adb:
         self.avisar(aviso or f"Ligando o emulador ({avd})… pode levar até 1 minuto.")
         self._serial_guardado = (None, 0.0)
         self._config_leve(avd)
+        modelo_args, modelo_boot = self._modelo_fixo(avd, emu)
+        frio = []  # aparelho diferente do que está no Quick Boot: o modelo só entra num boot a frio
+        if modelo_boot != (self.cfg.get("emu_perfil_boot") or "") and not {"-wipe-data", "-no-snapshot-load"} & set(extra_args):
+            frio = ["-no-snapshot-load"]
+            limite_s = max(limite_s, 480)  # boot a frio + o Android reprocessando os apps
+            self.mexendo_emulador_ate = max(self.mexendo_emulador_ate, time.monotonic() + limite_s + 60)
+            if not aviso:
+                self.avisar(f"Ligando o emulador ({avd}) com o aparelho novo… desta vez demora uns 2-3 minutos.")
         if WINDOWS:  # continua aberto se o painel fechar. Console escondido (não DETACHED_PROCESS):
             # sem console, o crashpad_handler do emulador abre uma janela preta de console.
             extra = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -4609,7 +4729,11 @@ class Adb:
                 hw += ["-dns-server", dns]
             if self.cfg.get("emulador_leve", True):
                 hw.append("-no-boot-anim")  # pula a animação do logo: liga mais rápido
-            proc = subprocess.Popen([emu, "-avd", avd, *hw, *extra_args], stdin=subprocess.DEVNULL,
+                hw.append("-no-metrics")    # o emulador não fica mandando estatísticas de uso ao Google
+                vsync = int(self.cfg.get("vsync_emulador") or 0)
+                if 10 <= vsync < 60:  # a tela é desenhada pela CPU (SwiftShader): 30 quadros pesam metade
+                    hw += ["-vsync-rate", str(vsync)]
+            proc = subprocess.Popen([emu, "-avd", avd, *hw, *modelo_args, *frio, *extra_args], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, **extra)
         except OSError as e:
@@ -4626,6 +4750,10 @@ class Adb:
                 prontos = [s for s, estado in self._emuladores_adb().items() if estado == "device"]
                 if prontos and self._rodar(["-s", prontos[0], "shell", "getprop", "sys.boot_completed"],
                                            timeout=10).strip() == "1":
+                    if modelo_boot != (self.cfg.get("emu_perfil_boot") or ""):
+                        self.cfg["emu_perfil_boot"] = modelo_boot  # o Quick Boot agora guarda este aparelho
+                        self.ui.put(("salvar",))
+                        registrar(f"emulador {avd}: ligou como {modelo_boot.split('|')[0] or 'o modelo original'}")
                     self._depois_de_ligar(avd, prontos[0])
                     return
             except AdbErro:
@@ -6737,14 +6865,17 @@ class Painel:
                 m.add_checkbutton(label=rotulo, variable=self.vars_emulador[chave],
                                   command=lambda c=chave: self.mudar_emu_akmgen(c))
             marcas = tk.Menu(m, tearoff=0)
-            self.vars_emulador["emu_marca"] = tk.StringVar(m, self.cfg.get("emu_marca") or "todas")
-            for valor in ["todas"] + list(akmgen.MARCAS):
-                nome = "Qualquer marca" if valor == "todas" else valor.capitalize()
+            self.vars_emulador["emu_marca"] = tk.StringVar(m, self.cfg.get("emu_marca") or "padrao")
+            for valor in ["padrao", "todas"] + list(akmgen.MARCAS):  # "padrao" no lugar de "" (o Tk troca vazio)
+                nome = {"padrao": "Samsung ou Pixel", "todas": "Qualquer marca", "google": "Google (Pixel)"}.get(
+                    valor, valor.capitalize())
                 marcas.add_radiobutton(label=nome, value=valor, variable=self.vars_emulador["emu_marca"],
                                        command=lambda v=valor, n=nome: self.mudar_emulador(
-                                           "emu_marca", "" if v == "todas" else v, f"Marca do aparelho: {n}"))
+                                           "emu_marca", "" if v == "padrao" else v, f"Marca do aparelho: {n}"))
             m.add_cascade(label="      Marca do aparelho sorteado", menu=marcas)
-            m.add_command(label="📱 Trocar o aparelho agora (sem desligar o emulador)",
+            fixo = self._modelo_fixo_ligado()
+            m.add_command(label="📱 Trocar o aparelho agora (religa o emulador, uns 2-3 minutos)" if fixo
+                          else "📱 Trocar o aparelho agora (sem desligar o emulador)",
                           command=self.trocar_aparelho_agora)
             m.add_command(label="📱 Aparelho novo de verdade: zera o emulador e reinstala o TikTok…",
                           command=self.aparelho_novo_de_verdade)
@@ -6770,7 +6901,8 @@ class Painel:
 
     # Akmgen no emulador do Android Studio: (chave do textos.json, o que aparece no ⚙)
     EMU_AKMGEN = (
-        ("emu_aparelho_novo", "📱 Aparelho novo a cada vez que liga: modelo, Android ID e número de telefone"),
+        ("emu_modelo_fixo", "📱 Celular com modelo de Samsung/Pixel (o mesmo sempre, também com Play Store)"),
+        ("emu_aparelho_novo", "📱 Aparelho novo a cada vez que liga: modelo e número (liga a frio, uns 2-3 min)"),
         ("emu_bateria", "🔋 Bateria simulada (sem isso o celular fica sempre em 100%, na tomada)"),
         ("emu_acelerometro", "🎢 Acelerômetro com tremida de mão (±0,5 g; sem isso fica parado)"),
     )
@@ -6789,10 +6921,25 @@ class Painel:
             self.status(f"{nome}: {'ligado' if self.cfg[chave] else 'desligado'}. "
                         "Vale na próxima vez que ligar o emulador.", "ok")
 
+    def _modelo_fixo_ligado(self):
+        return bool(akmgen) and not self.adb.waydroid and self.cfg.get("emu_modelo_fixo", True)
+
     def trocar_aparelho_agora(self):
-        """📱 Dá uma identidade nova ao celular que já está ligado."""
-        self.status("Trocando o aparelho do celular…")
-        self.adb.agendar(self.adb.aparelho_novo)
+        """📱 Dá uma identidade nova ao celular. Com o modelo fixo, religa o emulador com outro Samsung/Pixel."""
+        if not self._modelo_fixo_ligado():
+            self.status("Trocando o aparelho do celular…")
+            self.adb.agendar(self.adb.aparelho_novo)
+            return
+        if self.ligando_emulador:
+            self.status("O emulador já está ligando. Espere terminar.", "erro")
+            return
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        self.ligando_emulador = True
+        self.atualizar_botao_ligar()
+        self.status("📱 Escolhendo outro aparelho… o emulador vai religar (uns 2-3 minutos).")
+        self.adb.agendar(self.adb.trocar_modelo)
 
     def criar_celular(self):
         """📲 Cria o celular virtual do painel (demora: baixa o Android do Google)."""
@@ -9858,7 +10005,8 @@ class PainelGravacoes:
         cor = t["muted"] if not r else (t["ok"] if r["ok"] else t["erro"])
         bola = tk.Label(linha, text="●", font=p.fonte(-5), bg=t["bg"], fg=cor)
         bola.pack(side="left", padx=(0, 6))
-        a = tk.Label(linha, text=mostra_proxy(px), font=p.fonte(-2, "bold" if em_uso else "normal"), bg=t["bg"],
+        fixo = " 📌" if px in self.proxies_fixos() else ""
+        a = tk.Label(linha, text=mostra_proxy(px) + fixo, font=p.fonte(-2, "bold" if em_uso else "normal"), bg=t["bg"],
                      fg=t["accent"] if em_uso else t["text"], anchor="w", cursor="hand2")
         a.pack(side="left")
         info = ("em uso" if em_uso else "") if not r else (
@@ -9878,10 +10026,26 @@ class PainelGravacoes:
         m.add_command(label="Testar", command=lambda: self.testar_todos_proxies([px]))
         m.add_command(label="Copiar", command=lambda: self.copiar_valor(px, "Proxy"))
         m.add_separator()
-        m.add_command(label="Tirar da lista", command=lambda: self.tirar_da_lista([px]))
+        if px in self.proxies_fixos():
+            m.add_command(label="📌 Fixo (do proxies_fixos.txt): não sai da lista", state="disabled")
+        else:
+            m.add_command(label="Tirar da lista", command=lambda: self.tirar_da_lista([px]))
         m.tk_popup(e.x_root, e.y_root)
 
+    def proxies_fixos(self):
+        """Os do proxies_fixos.txt (relidos no máximo a cada 5 s: a aba chama isto em cada linha)."""
+        agora = time.monotonic()
+        cache = getattr(self, "_fixos_cache", (0.0, []))
+        if agora - cache[0] > 5:
+            cache = (agora, proxies_fixos())
+            self._fixos_cache = cache
+        return cache[1]
+
     def tirar_da_lista(self, quais):
+        fixos = self.proxies_fixos()
+        quais = [x for x in quais if x not in fixos]
+        if not quais:
+            return self.status("Os proxies 📌 fixos não saem da lista.", "erro")
         self.cfg["proxies"] = [x for x in self.cfg.get("proxies") or [] if x not in quais]
         self.p.salvar()
         self.construir()
@@ -9982,7 +10146,7 @@ class PainelGravacoes:
                                     command=lambda v=valor, n=nome: self.mudar_dns(v, n))
             m.add_cascade(label="DNS do emulador (ao ligar)", menu=dns)
         caidos = [x for x, r in getattr(self, "testes_proxy", {}).items()
-                  if not r["ok"] and x in (self.cfg.get("proxies") or [])]
+                  if not r["ok"] and x in (self.cfg.get("proxies") or []) and x not in self.proxies_fixos()]
         m.add_command(label=f"Tirar da lista os que caíram ({len(caidos)})", command=lambda: self.tirar_da_lista(caidos),
                       state="normal" if caidos else "disabled")
         self.popup(m, widget)

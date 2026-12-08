@@ -14,5 +14,6 @@ textos.json.*
 fotos/
 gravacoes/
 proxies_lista.txt
+proxies_fixos.txt
 *.log
 pacote_amigo.zip

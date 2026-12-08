@@ -38,3 +38,5 @@ PERFIS = {
 }
 
 MARCAS = sorted({p["marca"] for p in PERFIS.values() if p.get("marca")})
+# Sem marca escolhida, o sorteio fica entre estas (as que já funcionam no Waydroid).
+MARCAS_PADRAO = ("samsung", "google")

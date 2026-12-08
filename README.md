@@ -173,7 +173,9 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   **⟳ Testar todos** testa a lista de uma vez pelo PC (HTTPS, como os apps) e mostra o país dos que funcionam.
   Botões: **⇆ Próximo**, **🎲 Aleatório**, **+ Adicionar meus** (cola vários de uma vez, `ip:porta` ou
   `ip:porta:usuário:senha`, também `usuário:senha@ip:porta`; já vem preenchido se houver proxies copiados, e testa
-  os novos) e **⟳ Testar todos**. Botão direito num proxy: usar, testar, copiar, tirar da lista; no ⋯: tirar os
+  os novos) e **⟳ Testar todos**. **📌 Fixos:** os proxies do `proxies_fixos.txt` (ao lado do painel, um por
+  linha, fora do git porque tem senha) entram sozinhos no começo da lista toda vez que o painel abre e não saem
+  dela (nem pelo "tirar os que caíram"). Botão direito num proxy: usar, testar, copiar, tirar da lista; no ⋯: tirar os
   que caíram. O proxy fica só nesta aba (saiu da aba Mensagens) e não há mais download de proxies grátis: o
   Próximo/Aleatório só usa a lista, e os que não respondem continuam nela.
   - **Proxy SOCKS5 (🧦):** a lista aceita `socks5://ip:porta` e `socks5://ip:porta:usuário:senha` (também
@@ -197,6 +199,23 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
 - **Akmgen no emulador do Android Studio (pasta `akmgen/`):** o que no Linux são os scripts `.sh` do Akmgen, no
   Windows são módulos Python dentro do painel (vão no `.exe`; não precisa de Python nem de senha no PC do cliente).
   Em ⚙ → **Ao ligar o emulador (Android Studio)**:
+  - **📱 Celular com modelo de Samsung/Pixel** (`emu_modelo_fixo`, ligado por padrão, desde 07/12/2026): vale
+    também na imagem com Play Store, sem root (`akmgen/ramdisk.py`). O painel monta uma cópia do `ramdisk.img`
+    na pasta do aparelho (`ramdisk-aparelho.img`) com `/force_debuggable` e `/adb_debug.prop` — o mecanismo de
+    "ramdisk de debug" do próprio Android, que o init lê **depois** do `build.prop` — e liga o emulador com
+    `-ramdisk <cópia> -append-userspace-opt androidboot.verifiedbootstate=orange` (o init só lê o arquivo com o
+    bootloader "destravado"; `vbmeta.device_state=unlocked` não basta no Android 16). Modelo, marca, fingerprint
+    e série mudam para todos os apps desde o boot; o adb continua sem root.
+    - O aparelho é sorteado uma vez (Samsung ou Pixel, ou a marca do ⚙) e fica fixo (`emu_perfil`,
+      `emu_serial_aparelho`): ligar de novo é Quick Boot (~15 s). Quando o aparelho muda (`emu_perfil_boot`
+      diferente), o painel liga a frio sozinho (`-no-snapshot-load`): o primeiro boot com um fingerprint novo leva
+      uns 1,5-3 min, porque o Android acha que foi atualizado e reprocessa os apps.
+    - **Nunca** vão no ramdisk o patch de segurança, o release e o SDK (`ramdisk.PROIBIDAS`): o SM-A605FN diz
+      patch 2019-03-01, e no Android 16 isso é "downgrade" para o KeyMint, que não libera a criptografia dos
+      dados — o Android não termina de ligar (testado).
+    - Fica visível para os apps que o bootloader está destravado (`ro.boot.verifiedbootstate=orange`), como num
+      celular de verdade destravado.
+    - **📱 Trocar o aparelho agora** sorteia outro, religa o emulador e troca o número de telefone.
   - **📱 Aparelho novo a cada vez que liga** (`emu_aparelho_novo`, desligado por padrão): sorteia um dos 29
     aparelhos de verdade da lista (`akmgen/perfis.py`, a mesma do `waydroid-perfis.json`) e troca modelo, marca,
     fingerprint, número de série, o Android ID de cada app e o número de telefone. **Marca do aparelho sorteado** (`emu_marca`) limita a samsung,
@@ -211,9 +230,9 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - **Número de telefone:** sorteia um celular brasileiro (+55, DDD, 9…) pelo console do emulador
     (`adb emu phonenumber`), sem root. **IMEI e MAC não são trocados**: desde o Android 10 os apps não
     conseguem ler o IMEI, e o MAC que vai para a rede já é sorteado por rede Wi-Fi.
-  - **Imagem com Play Store** (a que o instalador cria) não deixa o adb ser root: aí só o número muda, e o
-    rodapé diz que modelo e Android ID ficaram. Android ID novo de verdade nela: **📱 Aparelho novo de verdade**
-    (abaixo). Para trocar tudo sem zerar, a imagem tem de ser **Google APIs**.
+  - **Imagem com Play Store** (a que o instalador cria) não deixa o adb ser root: o modelo entra pelo ramdisk
+    (acima), mas o Android ID que cada app vê não muda. Android ID novo de verdade nela: **📱 Aparelho novo de
+    verdade** (abaixo), que já liga com outro Samsung/Pixel no mesmo boot.
   - **📱 Aparelho novo de verdade** (menu ♻ e ⚙ → Ao ligar o emulador): zera o emulador (wipe data, o mesmo do
     ♻ Reinstalar do zero), sorteia número e modelo pelo Akmgen e reinstala o TikTok e o TikTok Studio sozinho.
     É o jeito de o TikTok ver outro Android ID na imagem com Play Store. Como depois de zerar a Play Store fica
@@ -499,6 +518,12 @@ Agora o próprio painel faz isso: antes de ligar, ajusta o `config.ini` do apare
 na primeira vez que cada aparelho liga, desliga animações e Bluetooth e desativa os apps da lista `APPS_PESADOS`
 (inclusive a Play Store, desde 04/12/2026). A
 resolução não muda (as gravações dependem dela). Para desligar: `"emulador_leve": false` no `textos.json`.
+
+Desde 07/12/2026 (`VERSAO_LEVE` 5): Fotos, Telefone, Contatos, Health Connect, sugestões das Configurações,
+Switch Access, papel de parede e Markup também saem (abriam sozinhos e deixavam a memória do Android quase cheia:
+143 MB livres de 4 GB; depois, uns 900 MB); dados móveis junto com o Wi-Fi e sugestões de redes desligados. O
+emulador liga com `-no-metrics` e `-vsync-rate 30` (`vsync_emulador`; 0 = os 60 padrão): a tela é desenhada pela
+CPU (SwiftShader), então 30 quadros pesam bem menos. O Chrome fica (plano B da verificação do TikTok).
 
 ### Histórico (01/12/2026)
 

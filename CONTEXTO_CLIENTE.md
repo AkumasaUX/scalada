@@ -57,7 +57,11 @@ Arquivos: `painel_textos.py` (tudo), `iniciar_tudo.py` (abre tudo e liga o emula
 - **📱 Aparelho novo vem desligado.** Trocar a identidade no meio do uso pode derrubar a conta logada do cliente,
   então `emu_aparelho_novo` começa em `false` e ele liga quando quiser (⚙). A 🔋 bateria simulada vem ligada: não
   mexe em conta nenhuma. E o aparelho novo **não** apaga os dados do TikTok — isso é só o botão ♻.
-- **Imagem com Play Store não deixa trocar o modelo.** O `Celular_Painel` usa `google_apis_playstore` (a Play Store
+- **Modelo de Samsung/Pixel pelo ramdisk (07/12/2026).** Na imagem com Play Store o modelo entra antes de o Android
+  subir (`akmgen/ramdisk.py`, ligado com `emu_modelo_fixo`), sem root. O aparelho fica fixo: trocar = boot a frio
+  (uns 2-3 min). **Nunca** pôr o patch de segurança, o release ou o SDK no ramdisk: patch mais velho trava o boot
+  (KeyMint). O item abaixo continua valendo para o Android ID, que só muda zerando.
+- **Imagem com Play Store não deixa trocar o modelo (pelo adb).** O `Celular_Painel` usa `google_apis_playstore` (a Play Store
   fornece serviços que a verificação do TikTok usa), e nela o adb não vira root: do 📱 aparelho novo só o número
   de telefone pega. O Android ID que os apps veem (por app, desde o Android 8) só muda zerando o emulador: é o
   botão ♻ → 📱 Aparelho novo de verdade (zera e reinstala o TikTok e o Studio da pasta `apps` sozinho).

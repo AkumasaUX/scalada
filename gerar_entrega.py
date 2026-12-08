@@ -33,6 +33,7 @@ PREFERENCIAS = (
     "atraso_toque_ms", "painel_gravacoes", "aba_direita", "aba_cadastro", "curtir_auto_s", "emails_so_livres",
     "studio_prioridade", "senhas_listas", "bios", "dns_emulador", "akmgen_ao_ligar", "akmgen_aparelho", "akmgen_proxy", "akmgen_bateria",
     "akmgen_leve", "emu_aparelho_novo", "emu_marca", "emu_bateria", "emu_acelerometro", "emu_acel_ruido_g",
+    "emu_modelo_fixo", "vsync_emulador",  # o aparelho sorteado (emu_perfil) não vai: o cliente sorteia o dele
 )
 
 BAT_INSTALAR = r"""@echo off

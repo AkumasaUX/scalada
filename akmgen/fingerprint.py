@@ -27,7 +27,7 @@ import string
 import time
 
 from . import adb_utils as a
-from .perfis import MARCAS, PERFIS
+from .perfis import MARCAS, MARCAS_PADRAO, PERFIS
 
 TIKTOK = ("com.zhiliaoapp.musically", "com.ss.android.tt.creator", "com.ss.android.ugc.trill")
 SSAID = "/data/system/users/0/settings_ssaid.xml"  # o Android ID de cada app (Android 8+)
@@ -35,15 +35,19 @@ DDDS = ("11", "21", "31", "41", "48", "51", "61", "62", "71", "81", "85", "91", 
 
 
 def listar_perfis(marca=""):
-    """Nomes dos aparelhos da lista, de uma marca ou de todas."""
-    return [k for k, p in PERFIS.items() if not marca or marca == "todas" or p.get("marca") == marca]
+    """Nomes dos aparelhos da lista: de uma marca, de todas ("todas") ou, sem marca, de MARCAS_PADRAO."""
+    if marca == "todas":
+        return list(PERFIS)
+    marcas = (marca,) if marca else MARCAS_PADRAO
+    return [k for k, p in PERFIS.items() if p.get("marca") in marcas]
 
 
 def escolher_perfil(pedido="", ultimo=""):
-    """(nome, dados) de um aparelho: o pedido, um da marca pedida, ou um sorteado (nunca o último usado)."""
+    """(nome, dados) de um aparelho: o pedido, um da marca pedida ("todas" = qualquer uma) ou, sem pedido,
+    um Samsung ou Pixel sorteado (nunca o último usado)."""
     if pedido in PERFIS:
         return pedido, PERFIS[pedido]
-    pool = listar_perfis(pedido or "todas")
+    pool = listar_perfis(pedido)
     if not pool:
         raise a.AkmgenErro(f"Não tenho aparelho da marca \"{pedido}\". Tenho: {', '.join(MARCAS)}.")
     nome = random.choice([k for k in pool if k != ultimo] or pool)
@@ -93,13 +97,14 @@ def reiniciar_android(serial, limite_s=150, avisar=lambda m: None):
     return False
 
 
-def props_do_perfil(perfil, release):
-    """As propriedades que descrevem o aparelho, já com o fingerprint montado."""
+def props_do_perfil(perfil, release, serial=None):
+    """As propriedades que descrevem o aparelho, já com o fingerprint montado.
+    serial: número de série fixo (o painel guarda um por aparelho); None = sorteia."""
     brand, name = perfil["brand"], perfil["name"]
     device, model = perfil["device"], perfil["model"]
     bid, inc = perfil["id"], perfil["incremental"]
     fp = f"{brand}/{name}/{device}:{release}/{bid}/{inc}:user/release-keys"
-    serial = gerar_serial()
+    serial = serial or gerar_serial()
     props = {
         "ro.product.brand": brand,
         "ro.product.manufacturer": perfil["manufacturer"],
