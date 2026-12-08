@@ -29,7 +29,9 @@ O emulador do Android Studio sincroniza a área de transferência com o PC, ent�
 |---|---|
 | `painel_textos.py` | Painel principal: textos prontos com um clique, mais COLAR / ENTER. |
 | `iniciar_tudo.py` | Abre o painel completo e liga o emulador (vira o `IniciarTudo.exe`). |
+| `editor_blocos.py` | O editor de blocos das gravações (aberto pelo painel de gravações). |
 | `waydroid_linux.py` | Só no Linux: Waydroid (ligar, conectar o adb) e teclas globais por `/dev/input`. |
+| `akmgen/` | O Akmgen dentro do painel: 📱 aparelho novo, 🔋 bateria simulada, 🧦 proxy SOCKS5 e 📲 criar o celular virtual. Vai dentro do `.exe`. |
 | `instalador/instalar_linux.sh` | Instalador do Linux (Waydroid, adb, tradução ARM, ícone do painel). |
 | `textos.json` | Criado automaticamente. Guarda os textos e as configurações. |
 
@@ -57,7 +59,7 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   para cima/baixo (a tecla vai junto) e apagar (pede confirmação). Mensagens com ⏎ apertam Enter depois.
 - **`{saudacao}`** dentro de um texto vira "Bom dia" (5h–11h59), "Boa tarde" (12h–17h59) ou "Boa noite"
   pelo relógio do PC. Ex.: `{saudacao} família!`. O botão já mostra o texto trocado.
-- **Painel de gravações** (do outro lado do emulador): guarda vários caminhos de toques, organizados em
+- **Aba Gravações:** guarda vários caminhos de toques, organizados em
   pastas (ex.: uma pasta por jogo, uma gravação por canal de chat). A gravação **em uso** (●) roda antes de
   cada mensagem: o painel toca nos lugares gravados, espera a caixa abrir, envia o texto (e o Enter, se a
   mensagem tiver ⏎) e faz os passos de depois. Clicar numa gravação liga ou desliga o uso; **▶** faz o
@@ -113,8 +115,8 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     em vez de digitar. Ele cola o código e anota "Colar código" na gravação; no replay cada conta recebe o
     código dela (sozinho na scalefleet, pela caixinha nas outras). Com ▶ Pelo app o código já é tratado
     dentro do login, não precisa do 🔑.
-  - **Botões do painel principal também entram na gravação**: Trocar proxy (próximo, aleatório, baixar, buscar
-    novos), Remover proxy, ♻ Limpar dados e cache / Desinstalar e reinstalar (TikTok, Studio ou os dois), as
+  - **Botões do painel principal também entram na gravação**: Trocar proxy (próximo ou aleatório, da lista
+    da aba Proxies), Remover proxy, ♻ Limpar dados e cache / Desinstalar e reinstalar (TikTok, Studio ou os dois), as
     mensagens, Colar, Enter e Curtir automático. No replay o painel faz igual e espera terminar (o proxy
     trocar, o app reinstalar) antes do próximo passo; não pergunta de novo o que já foi confirmado ao gravar.
     Ficam de fora só o que não mexe no emulador (⚙, + Nova, Acoplado) e "Reinstalar o emulador" (desliga o
@@ -128,6 +130,24 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
     gravação/fila, se o ▶ Pelo app cair na verificação em branco, o painel tenta sozinho uma vez pelo Chrome.
   - **Login confere o e-mail**: com o emulador lento o Android perdia letras ("@gmail.c"); o painel lê o campo e
     digita de novo se faltar algo. "No internet connection" no login: espera e tenta de novo (até 3 vezes).
+  - **🧩 Editor de blocos** (botão **🧩 Montar em blocos**, ou botão direito numa gravação → **Editar em
+    blocos…**): monta e muda gravações ligando blocos com setas, sem precisar gravar de novo. A paleta da
+    esquerda tem os toques e teclas do celular, **⏱ Esperar**, **✎ Ponto do texto** e todos os botões do painel
+    (login, colar, proxy, Gerenciador…). Clicar num bloco põe ele depois do bloco escolhido; arrastar o ● da
+    direita de um bloco até outro muda a ordem. O lado direito mostra os detalhes do bloco escolhido (no toque,
+    clique no celularzinho para escolher o ponto). **Del** apaga, **Ctrl+D** duplica, **Ctrl+Z** desfaz,
+    **⟲ Organizar** põe tudo em fileiras, **▶ Testar** salva e roda. Blocos de borda tracejada estão soltos:
+    ficam guardados mas não rodam. Gravações feitas no ● Gravar nova abrem aqui também.
+  - **Gravação dentro de gravação:** na paleta, em **Gravações**, cada gravação pronta vira um bloco **↪**:
+    roda ela inteira como um passo só (ex.: "Login" + "Trocar foto" + "Postar" numa "Rotina completa"). Vale
+    em todo lugar (clique, ▶, ⚡ das contas, fila de contas, usar antes das mensagens) e sempre usa a versão
+    atual da de dentro. Até 8 níveis; uma gravação que usaria ela mesma (direto ou por outra) não é aceita.
+    Renomear ou mover a de dentro atualiza quem usa; apagar avisa antes. No arquivo: `{"acao": "gravacao",
+    "pasta", "nome"}`; a pausa é `{"acao": "esperar", "segundos"}`; a posição dos blocos fica em `"editor"`.
+  - **🔁 Repetir (automação da automação):** clique num bloco ↪ e escolha **Quantas vezes rodar** (1 a 999; atalhos
+    1, 2, 3, 5, 10, 20) e a **Pausa entre as vezes** (segundos; não pausa depois da última). O bloco mostra
+    "🔁 5×, pausa 3 s". No arquivo: `"vezes"` e `"pausa_s"` no passo `gravacao` (1 vez = sem a chave). Uma gravação
+    que, aberta com as repetições, passaria de 50 000 passos não roda (avisa para diminuir).
   - **🗑 Apagar gravações…** (embaixo do painel de gravações, ou no ⋯): escolhe várias (ou **Todas**) e
     apaga de uma vez; a pasta que fica vazia some (menos a Geral). A confirmação é no próprio botão (ele vira
     **Sim, apagar N**: clique de novo), sem janelinha do Windows que pode ficar escondida atrás do painel. O
@@ -139,7 +159,107 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   - Funciona com o jogo em pé ou deitado. Se o jogo mudar de layout, grave de novo. Se a caixa demorar
     para abrir e o texto se perder, aumente `atraso_toque_ms` (padrão 500). Com a tela do emulador apagada
     os toques se perdem.
-- **Aba E-mails** (no painel da direita, ao lado de Gravações): conecta ao painel **Caixa de Recebimento**
+- **Uma janela só, com abas:** Mensagens, Gravações, E-mails, Contas, **Cadastro** e Empresa, em duas linhas de
+  três. Em cima ficam o selo do emulador, o Curtir auto, o **⋯** (menu da aba aberta) e o **⚙**; embaixo, um rodapé
+  de recados para todas as abas. As teclas (F1–F11 e as das gravações) valem com qualquer aba aberta, e a faixa
+  vermelha "● Gravando" com Concluir/Cancelar aparece em todas, inclusive em Mensagens. (Antes eram duas
+  janelas, uma de cada lado do emulador; na primeira vez a janela abre em Mensagens, com pelo menos 380 de
+  largura.) **Cadastro** junta Senhas, Bio e Fotos, com três botões de troca logo abaixo das abas, e volta para a
+  última das três que estava aberta (`aba_cadastro`; `aba_direita` continua guardando `senhas`, `bio` ou
+  `fotos`). As explicações longas de cada aba ficam em **ⓘ Dicas desta aba**, que abre e fecha.
+- **Aba 🌐 Proxies:** em cima, o proxy **em uso no emulador** (com ✕ tirar) e o último teste dele (tempo de resposta,
+  IP de saída e cidade/país). Embaixo, **Meus proxies** (`proxies` no textos.json): clicar num põe ele no emulador
+  (testa antes; se não responder, avisa e não troca); bolinha verde = funcionou no último teste, vermelha = caiu.
+  **⟳ Testar todos** testa a lista de uma vez pelo PC (HTTPS, como os apps) e mostra o país dos que funcionam.
+  Botões: **⇆ Próximo**, **🎲 Aleatório**, **+ Adicionar meus** (cola vários de uma vez, `ip:porta` ou
+  `ip:porta:usuário:senha`, também `usuário:senha@ip:porta`; já vem preenchido se houver proxies copiados, e testa
+  os novos) e **⟳ Testar todos**. Botão direito num proxy: usar, testar, copiar, tirar da lista; no ⋯: tirar os
+  que caíram. O proxy fica só nesta aba (saiu da aba Mensagens) e não há mais download de proxies grátis: o
+  Próximo/Aleatório só usa a lista, e os que não respondem continuam nela.
+  - **Proxy SOCKS5 (🧦):** a lista aceita `socks5://ip:porta` e `socks5://ip:porta:usuário:senha` (também
+    `socks5h://`). O Android não fala SOCKS de jeito nenhum, então todo SOCKS5 passa pela **ponte** do painel
+    (abaixo), que fala HTTP com o celular e SOCKS5 com o proxy — quem faz o SOCKS5 é a pasta `akmgen/`. O teste do
+    proxy (⟳, Próximo, Aleatório e a conferida de cada minuto) também passa por lá, porque o urllib não fala SOCKS.
+    Sem a pasta `akmgen/` as linhas `socks5://` são ignoradas, como antes. SOCKS4 não serve.
+  - **Proxy com senha (🔒):** o Android só aceita `ip:porta`, então o painel abre uma **ponte** no PC (porta 8899,
+    no IP do PC visto pelo emulador: o gateway do Waydroid, ou 127.0.0.1 → 10.0.2.2 no emulador do Android
+    Studio). No Windows (emulador do Android Studio) funciona igual: a ponte escuta só no 127.0.0.1, então o
+    firewall não pergunta nada. O celular usa a ponte e a ponte põe o usuário e a senha em cada pedido ao proxy (HTTPS passa em
+    túnel). Só aceita conexões do próprio PC e de redes internas. **Com o painel fechado o emulador fica sem
+    internet** até o painel abrir de novo (a ponte volta sozinha) ou tirar o proxy. A senha só fica no
+    textos.json: na tela, no Status e no erros.log aparece `ip:porta 🔒`.
+- **Emulador do Android Studio (Windows): ⚙ → Ao ligar o emulador (Android Studio)** junta tudo num lugar, cada
+  coisa ligando/desligando sozinha: ⚡ modo leve (`emulador_leve`), memória (`ram_emulador_mb`), núcleos
+  (`nucleos_emulador`), vídeo (`gpu_emulador`), DNS (`dns_emulador`), 📱 aparelho novo e 🔋 bateria simulada (Akmgen,
+  abaixo), atalho para a aba Proxies (proxy com senha ou SOCKS5, vale na hora) e ♻ reinstalar do zero. Tudo vale na
+  próxima vez que ligar, menos a bateria e o 📱 Trocar agora, que valem na hora. No Waydroid esse item não aparece
+  (lá fica o menu do Akmgen).
+- **Akmgen no emulador do Android Studio (pasta `akmgen/`):** o que no Linux são os scripts `.sh` do Akmgen, no
+  Windows são módulos Python dentro do painel (vão no `.exe`; não precisa de Python nem de senha no PC do cliente).
+  Em ⚙ → **Ao ligar o emulador (Android Studio)**:
+  - **📱 Aparelho novo a cada vez que liga** (`emu_aparelho_novo`, desligado por padrão): sorteia um dos 29
+    aparelhos de verdade da lista (`akmgen/perfis.py`, a mesma do `waydroid-perfis.json`) e troca modelo, marca,
+    fingerprint, número de série, o Android ID de cada app e o número de telefone. **Marca do aparelho sorteado** (`emu_marca`) limita a samsung,
+    google, xiaomi ou motorola; o aparelho não repete duas vezes seguidas (`emu_aparelho_ultimo`).
+    **📱 Trocar o aparelho agora** faz isso no celular já ligado, sem religar. Não apaga os dados do TikTok — isso
+    continua sendo o botão ♻, de propósito: trocar de aparelho não deve derrubar a conta em uso.
+  - O release e o SDK do Android **não** são trocados: têm de combinar com o sistema que está rodando.
+  - **Android ID:** desde o Android 8 cada app vê o seu próprio, guardado no `settings_ssaid.xml`; o
+    `settings put secure android_id` não muda o que o TikTok vê. O painel apaga esse arquivo e reinicia só o
+    Android (stop/start, uns 30-60 s, o emulador fica ligado): todo app ganha um ID novo. O reinício também faz
+    os apps verem o modelo novo (o `Build.MODEL` fica guardado desde que o Android subiu).
+  - **Número de telefone:** sorteia um celular brasileiro (+55, DDD, 9…) pelo console do emulador
+    (`adb emu phonenumber`), sem root. **IMEI e MAC não são trocados**: desde o Android 10 os apps não
+    conseguem ler o IMEI, e o MAC que vai para a rede já é sorteado por rede Wi-Fi.
+  - **Imagem com Play Store** (a que o instalador cria) não deixa o adb ser root: aí só o número muda, e o
+    rodapé diz que modelo e Android ID ficaram. Android ID novo de verdade nela: **📱 Aparelho novo de verdade**
+    (abaixo). Para trocar tudo sem zerar, a imagem tem de ser **Google APIs**.
+  - **📱 Aparelho novo de verdade** (menu ♻ e ⚙ → Ao ligar o emulador): zera o emulador (wipe data, o mesmo do
+    ♻ Reinstalar do zero), sorteia número e modelo pelo Akmgen e reinstala o TikTok e o TikTok Studio sozinho.
+    É o jeito de o TikTok ver outro Android ID na imagem com Play Store. Como depois de zerar a Play Store fica
+    sem conta, os apps voltam pelos instaladores da pasta `apps`: o painel confere se eles estão lá **antes** de
+    apagar qualquer coisa (se faltar, avisa e não faz nada). Pergunta uma vez; leva uns 5-10 min. As contas
+    guardadas no painel continuam. Não entra em gravações (desliga o emulador, como o Reinstalar do zero).
+  - **🔋 Bateria simulada** (`emu_bateria`, ligada por padrão): começa entre 40% e 95%, perde 1% a cada 2-5 min e
+    "põe na tomada" perto dos 20% até uns 80-95%, com a temperatura variando — em vez dos eternos 100% na tomada,
+    que denunciam emulador. Roda numa thread do painel; desligar a opção devolve a bateria real na hora, e fechar o
+    painel só para a simulação.
+  - **🎢 Acelerômetro com tremida de mão** (`emu_acelerometro`, ligado por padrão; tamanho em `emu_acel_ruido_g`,
+    0.5 = ±0,5 g por eixo): a mesma conta do `waydroid-sensord` (celular inclinado 15°, "respiração" da mão,
+    ruído fino e ±0,5 g uniforme), mandada ~10 vezes por segundo pelo console do emulador (uma conexão TCP só,
+    com o token de `%USERPROFILE%\.emulator_console_auth_token`; sem console, usa `adb emu`, 2 por segundo).
+    Liga ao ligar o emulador e na hora pelo ⚙; desligado ou com o painel fechado, fica só a gravidade. Com ele
+    ligado o painel trava a rotação automática da tela (`tela_fixa`): a tremida poderia girar a tela sozinha e
+    estragar as gravações. Os apps e jogos continuam escolhendo a própria orientação.
+  - **📲 Criar o celular do painel** aparece quando não há nenhum aparelho virtual: cria o `Celular_Painel`
+    (1080×2400, 420 dpi) com o SDK que já estiver no PC. A primeira instalação continua sendo o
+    `1 - Instalar o emulador.bat`, que baixa o SDK do zero e liga a aceleração do processador.
+  - No terminal, para testar sem abrir o painel: `python -m akmgen.fingerprint --listar`, `python -m akmgen.bateria`,
+    `python -m akmgen.proxy socks5://ip:porta`, `python -m akmgen.setup_emulador`, `python -m akmgen.cli`.
+- **Emulador do Android Studio (Windows):** ⋯ da aba Proxies → **DNS do emulador (ao ligar)**: o do PC, Cloudflare,
+  Google ou Quad9 (`dns_emulador` no textos.json; vira `-dns-server` ao ligar). O "deixar leve" agora também zera
+  o `animator_duration_scale` e limita os apps em segundo plano (`max_cached_processes=8`); os aparelhos já
+  ajustados recebem isso na próxima ligada (VERSAO_LEVE 4).
+- **Scripts do Akmgen ao ligar o Waydroid** (pasta `~/Documentos/Akmgen`, ou `pasta_akmgen` no textos.json;
+  `akmgen_ao_ligar: false` desliga): toda vez que o painel liga o Waydroid, antes de abrir roda o
+  `aplicar-agora.sh` pelo pkexec (pede a senha): fingerprint, serial, Android ID e DNS novos, **dados do TikTok
+  apagados**, e o container reinicia (o `waydroid-net.sh` sorteia o MAC e pega o próximo proxy rotativo). Depois
+  que o Android liga: animações desligadas, `max_cached_processes=8` e o simulador de bateria
+  (`waydroid-bateria.sh`). A resolução do `waydroid-rapido.sh` (720×1600) **não** é aplicada: o painel usa a
+  1080×2400 das gravações. Senha cancelada: liga com o mesmo aparelho.
+  Cada parte liga/desliga sozinha em ⚙ → **Ao ligar o Waydroid (Akmgen)**: 📱 aparelho novo (`akmgen_aparelho`),
+  🌐 proxy rotativo do Akmgen (`akmgen_proxy`; desligado, para o redsocks: internet direta ou o proxy do painel),
+  🔋 bateria simulada (`akmgen_bateria`; desligada, volta a bateria real) e ⚡ sem animações (`akmgen_leve`). A senha
+  é pedida uma vez só, e só quando precisa (aparelho novo, ou ligar/desligar o proxy rotativo). O MAC novo vem do
+  sistema, a cada vez que o container reinicia, e não tem opção.
+- **Aba 📱 Status do emulador:** mostra, em cartões, o **IMEI**, o **Android ID**, o **IP** (na internet e na rede do
+  PC), o **DNS**, a **geolocalização** (pelo IP de saída, aproximada; ip-api.com) e o GPS do celular, o **fingerprint**
+  (com modelo e versão do Android), o **proxy** do celular, o fuso e o idioma, e o **tempo de sessão** (celular ligado
+  há…, painel aberto há…, contando sozinho). Lê sozinha ao abrir a aba; **⟳ Atualizar** lê de novo. Clicar num valor
+  copia; **Copiar tudo** copia a lista. Avisa quando o fuso do celular não bate com o país do IP, quando o proxy não
+  responde e quando o painel tinha proxy mas o celular está sem. Emulador sem chip (Waydroid, AVD sem rádio) não tem
+  IMEI: o cartão diz isso. O IP de saída é testado pelo PC, passando pelo proxy do celular (ou o do painel).
+- **Aba E-mails:** conecta ao painel **Caixa de Recebimento**
   (https://esacaladaemail.netlify.app/) usando a mesma API e o mesmo token do site. Na primeira vez, informe
   o endereço da API (já vem `https://mail.scalefleet.com.br/painel-api`) e o token. A aba atualiza a cada
   10 s e mostra as contas online, as não lidas e as **chegadas recentes**, e avisa quando chega e-mail novo.
@@ -166,7 +286,7 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   que o emulador termina de ligar. "Nenhum" desliga. Vale quando o emulador é ligado pelo painel (botão ou
   `IniciarTudo.exe`), não quando é aberto pelo Android Studio. Só funciona com o emulador do
   Android Studio. BlueStacks, LDPlayer e os outros continuam sendo abertos por eles mesmos.
-- **Aba Senhas** (no painel da direita, ao lado de E-mails): **Gerar nova** junta um nome, uma data e um
+- **Cadastro → Senhas:** **Gerar nova** junta um nome, uma data e um
   bicho, cada um com a inicial maiúscula (ex.: `Julia2003Gato`), sem repetir as já geradas. **Colar** manda a
   senha para o emulador (fazendo antes a gravação em uso), **Copiar** só copia no PC. As senhas geradas ficam
   guardadas em `textos.json` (até 30), para saber qual foi usada; clicar numa delas cola de novo, botão direito
@@ -272,15 +392,14 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   Nunca digita a data num campo de telefone/e-mail. A data aparece como "June 14, 1997".
 - **Cadastro pelo e-mail:** no passo E-mail, se o TikTok estiver na tela de telefone, o painel toca em
   "Use phone or email" e na aba **Email** (só dentro do TikTok).
-- **Proxy:** testado com HTTPS antes de usar (muitos proxies grátis só passam HTTP e deixam o TikTok sem
-  internet). A cada minuto o painel confere o proxy do emulador; se morreu, tira e volta à internet do PC.
+- **Proxy:** testado com HTTPS antes de usar (proxy que só passa HTTP deixa o TikTok sem internet). A cada minuto o painel confere o proxy do emulador; se morreu, tira e volta à internet do PC.
 - **Aba E-mails, esconder:** cada conta de e-mail tem "esconder". As escondidas saem da lista e da ficha de
   conta; "N contas escondidas · ver" no fim da lista mostra de novo, e ⋯ → Mostrar contas escondidas traz
   todas de volta.
-- **Aba Bio:** 80 frases curtas para a bio (gerais, jogos, bichos, humor, motivação, música e comida) (o TikTok aceita até 80 letras). Clicar numa frase cola no
+- **Cadastro → Bio:** 80 frases curtas para a bio (gerais, jogos, bichos, humor, motivação, música e comida) (o TikTok aceita até 80 letras). Clicar numa frase cola no
   emulador; **Sortear e colar** escolhe uma diferente da última. **+ Nova** e botão direito (editar, apagar).
   ⋯ → Voltar às frases padrão.
-- **Aba Fotos:** banco de fotos de perfil na pasta `fotos`, ao lado do painel. **Gerar 10 fotos novas** desenha
+- **Cadastro → Fotos:** banco de fotos de perfil na pasta `fotos`, ao lado do painel. **Gerar 10 fotos novas** desenha
   fotos originais: pôr do sol, noite estrelada, mar, montanhas, abstrato, gatinho, patinha, flor, geométrico e
   luzes. Cada uma sai diferente, e nenhuma é foto de pessoa nem foi baixada da internet. **+ Do PC** copia
   imagens do computador. Clicar numa foto manda ela para a galeria do emulador (`Pictures/Perfil`) como a
@@ -288,9 +407,8 @@ Uso: tocar na caixa de texto no emulador, depois clicar na mensagem **ou apertar
   data. Miniaturas de JPG e WEBP precisam do Pillow (já vem nos `.exe`); sem ele só PNG e GIF aparecem.
 - **Colar** (rodapé) cola o que estiver copiado no PC. No modo DIGITAR, digita esse texto pelo ADBKeyBoard.
 - **+ Nova:** cria uma mensagem. `Ctrl+Enter` salva, `Esc` cancela.
-- **Acoplado / Solto** (Windows): acoplado, o painel de mensagens gruda na lateral do emulador com a mesma
-  altura e acompanha quando a janela se move; o de gravações fica do outro lado. Se um lado não tiver
-  espaço, o de gravações fica colado do lado de fora do de mensagens. Reconhece o emulador
+- **Acoplado / Solto** (Windows): acoplado, a janela do painel gruda na lateral do emulador (do lado escolhido
+  em ⚙; se não couber, do outro) com a mesma altura e acompanha quando a janela se move. Reconhece o emulador
   do Android Studio, BlueStacks, LDPlayer, MuMu, NoxPlayer e MEmu pelo título da janela.
 - **⚙ Opções:** tamanho da letra, tema (claro, escuro, alto contraste), envio colando ou digitando
   (ADBKeyBoard, abaixo), acoplar e de que lado.

@@ -30,8 +30,9 @@ PREFERENCIAS = (
     "app_ao_ligar", "ram_emulador_mb", "gpu_emulador", "nucleos_emulador", "nucleos_4", "emulador_leve",
     "atalhos_acoes", "acoes_sugeridas", "achar_campos", "avancar_sozinho", "perfil_automatico",
     "fonte", "tema", "modo", "atalhos_globais", "acoplar", "lado", "atraso_colar_ms", "espera_passos_ms",
-    "atraso_toque_ms", "painel_gravacoes", "aba_direita", "curtir_auto_s", "emails_so_livres",
-    "studio_prioridade", "senhas_listas", "bios",
+    "atraso_toque_ms", "painel_gravacoes", "aba_direita", "aba_cadastro", "curtir_auto_s", "emails_so_livres",
+    "studio_prioridade", "senhas_listas", "bios", "dns_emulador", "akmgen_ao_ligar", "akmgen_aparelho", "akmgen_proxy", "akmgen_bateria",
+    "akmgen_leve", "emu_aparelho_novo", "emu_marca", "emu_bateria", "emu_acelerometro", "emu_acel_ruido_g",
 )
 
 BAT_INSTALAR = r"""@echo off
@@ -208,7 +209,8 @@ def main_linux():
     shutil.rmtree(pasta, ignore_errors=True)
     prog = os.path.join(pasta, "programa")
     os.makedirs(prog)
-    for arq in ("painel_textos.py", "waydroid_linux.py", "iniciar_tudo.py", painel.ARQ_PROXIES,
+    copiar_pasta(os.path.join(AQUI, "akmgen"), os.path.join(prog, "akmgen"), (".py",))  # aparelho novo, bateria, SOCKS5
+    for arq in ("painel_textos.py", "editor_blocos.py", "waydroid_linux.py", "iniciar_tudo.py", painel.ARQ_PROXIES,
                 os.path.join("instalador", "instalar_linux.sh")):
         with open(os.path.join(AQUI, arq), "rb") as f:
             conteudo = f.read().replace(b"\r\n", b"\n")  # CRLF do Windows quebra o bash no Linux

@@ -113,7 +113,7 @@ fi
 passo "Copiando o painel para $DESTINO"
 mkdir -p "$DESTINO"
 # Programa: sempre a versão nova
-for f in painel_textos.py waydroid_linux.py iniciar_tudo.py; do
+for f in painel_textos.py editor_blocos.py waydroid_linux.py iniciar_tudo.py; do
     [ -f "$AQUI/$f" ] && cp -f "$AQUI/$f" "$DESTINO/"
 done
 # Dados: só o que ainda não existe (não apaga mensagens, gravações, contas e fotos do cliente)

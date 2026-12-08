@@ -52,10 +52,16 @@ VELOCIDADE_PADRAO = "2x"
 TECLAS_GRAVAVEIS = {"KEY_BACK": 4, "KEY_HOMEPAGE": 3, "KEY_APPSELECT": 187}
 WINDOWS = sys.platform == "win32"
 LINUX = sys.platform.startswith("linux")
+import editor_blocos as eb  # editor de blocos das gravações (editor_blocos.py, ao lado do painel)
+
 try:  # Waydroid e teclas globais no Linux (waydroid_linux.py, ao lado do painel)
     import waydroid_linux as wd
 except ImportError:
     wd = None
+try:  # Akmgen (pasta akmgen/, ao lado do painel): aparelho novo, bateria simulada, proxy SOCKS5
+    import akmgen
+except ImportError:  # sem a pasta akmgen/ o painel continua funcionando, só sem essas partes
+    akmgen = None
 # Linux numa sessão X11 (Linux Mint Cinnamon): dá para grudar o painel na janela do Waydroid
 X11 = bool(LINUX and wd and os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
 
@@ -181,6 +187,15 @@ CONFIG_PADRAO = {
     "curtir_auto_s": 30,        # curtir automático (F7): segundos entre uma curtida e outra
     "proxies": [],              # proxies HTTP que funcionaram (botão Trocar proxy), "ip:porta"
     "proxy_atual": "",          # proxy posto no emulador pelo painel ("" = nenhum)
+    "dns_emulador": "",         # emulador do Android Studio: DNS ao ligar (ex. "1.1.1.1,1.0.0.1"; "" = o do PC)
+    # Akmgen no emulador do Android Studio (pasta akmgen/). No Waydroid quem faz isto são os scripts .sh
+    # (as opções akmgen_* acima), por isso as chaves são outras.
+    "emu_aparelho_novo": False,  # ao ligar, dar identidade nova ao celular (modelo, nº de série, Android ID)
+    "emu_marca": "",            # marca do aparelho sorteado ("" = qualquer uma: samsung, google, xiaomi…)
+    "emu_aparelho_ultimo": "",  # último aparelho sorteado, para não repetir dois seguidos
+    "emu_bateria": True,        # bateria simulada (sem isso o celular fica em 100%, na tomada, para sempre)
+    "emu_acelerometro": True,   # acelerômetro com tremida de mão (sem isso fica parado, coisa de emulador)
+    "emu_acel_ruido_g": 0.5,    # tamanho da tremida, em g por eixo (0.5 = ±0,5 g, igual ao waydroid-sensord)
     "geometria": "",
     "ime_anterior": "",
 }
@@ -774,8 +789,11 @@ NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo Chrome", "col
               "empresa_preencher": "✎ Preencher empresa", "empresa_galeria": "Imagem do CNPJ",
               "proxy": "Trocar proxy", "proxy_remover": "Remover proxy", "limpar_apps": "♻ Limpar app",
               "reinstalar_apps": "♻ Reinstalar app", "mensagem": "Mensagem", "botao_colar": "Colar",
-              "botao_enter": "Enter", "curtir": "Curtir automático"}
+              "botao_enter": "Enter", "curtir": "Curtir automático",
+              # do editor de blocos: outra gravação como um passo só, e uma pausa
+              "gravacao": "↪ Gravação", "esperar": "⏱ Esperar"}
 ACOES_DA_CONTA = ("entrar_app", "entrar_chrome", "colar_email", "colar_senha")  # precisam de uma conta
+MAX_NIVEIS_GRAVACAO = 8  # gravação dentro de gravação dentro de gravação… até aqui
 
 
 def passo_valido(p):
@@ -803,6 +821,11 @@ def descrever_passos(passos):
     for p in passos:
         if p.get("texto") is True:
             partes.append("TEXTO")
+        elif p.get("acao") == "gravacao":
+            vezes = vezes_gravacao(p)
+            partes.append(f"↪ {p.get('nome', '?')}" + (f" ×{vezes}" if vezes > 1 else ""))
+        elif p.get("acao") == "esperar":
+            partes.append(f"⏱ {segundos_espera(p):g} s".replace(".", ","))
         elif "acao" in p:
             partes.append(NOMES_ACAO[p["acao"]])
         elif "tecla" in p:
@@ -810,6 +833,34 @@ def descrever_passos(passos):
         else:
             partes.append("Toque")
     return " → ".join(partes)
+
+
+MAX_REPETIR = 999          # um bloco ↪ Gravação roda a outra até 999 vezes seguidas
+MAX_PASSOS_ABERTOS = 50000  # depois de abrir as gravações de dentro (e as repetições): mais que isso é engano
+
+
+def vezes_gravacao(p):
+    """Quantas vezes um bloco ↪ Gravação roda a outra (1 a MAX_REPETIR)."""
+    try:
+        return min(max(int(p.get("vezes", 1)), 1), MAX_REPETIR)
+    except (TypeError, ValueError):
+        return 1
+
+
+def pausa_gravacao(p):
+    """Segundos de pausa entre uma vez e outra de um bloco ↪ Gravação repetido (0 a 10 min)."""
+    try:
+        return min(max(float(p.get("pausa_s", 0)), 0.0), 600.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def segundos_espera(p):
+    """Quanto um bloco ⏱ Esperar segura o replay (0 a 10 min)."""
+    try:
+        return min(max(float(p.get("segundos", 1)), 0.0), 600.0)
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def rotulo_espera(ms):
@@ -854,20 +905,111 @@ def ler_gravacao(caminho):
     extra = dados if isinstance(dados, dict) else {}
     atalho = extra.get("atalho")
     acao = extra.get("acao")
+    editor = extra.get("editor")
     return {"passos": passos, "atalho": atalho if atalho_valido(atalho) else None,
-            "acao": acao if acao in ACOES_GRAVACAO else "replay"}
+            "acao": acao if acao in ACOES_GRAVACAO else "replay",
+            "editor": editor if isinstance(editor, dict) else None}
+
+
+def ref_do_arquivo(caminho):
+    """gravacoes/<pasta>/<nome>.json -> (pasta, nome)."""
+    return os.path.basename(os.path.dirname(caminho)), os.path.basename(caminho)[:-5]
+
+
+def expandir_passos(passos, pilha=()):
+    """Troca cada passo "↪ Gravação" pelos passos daquela gravação (e as de dentro dela, até
+    MAX_NIVEIS_GRAVACAO). O ponto do texto que vale é só o da gravação de fora. ValueError se uma
+    gravação usada não existir mais ou se uma chamar a si mesma (direto ou por outra)."""
+    saida = []
+    for p in passos:
+        if p.get("acao") != "gravacao":
+            saida.append(p)
+            continue
+        ref = (str(p.get("pasta", "")), str(p.get("nome", "")))
+        if ref in pilha:
+            raise ValueError(f"\"{ref[1]}\" usa ela mesma como passo (" + " → ".join(n for _, n in pilha + (ref,)) + ")")
+        if len(pilha) >= MAX_NIVEIS_GRAVACAO:
+            raise ValueError(f"gravação dentro de gravação passou de {MAX_NIVEIS_GRAVACAO} níveis")
+        try:
+            filhos = ler_gravacao(arquivo_gravacao(*ref))["passos"]
+        except OSError:
+            raise ValueError(f"a gravação \"{ref[1]}\" (pasta {ref[0]}), usada como passo, não existe mais")
+        abertos = expandir_passos([f for f in filhos if f.get("texto") is not True], pilha + (ref,))
+        vezes, pausa = vezes_gravacao(p), pausa_gravacao(p)
+        if len(saida) + len(abertos) * vezes > MAX_PASSOS_ABERTOS:
+            raise ValueError(f"\"{ref[1]}\" repetida {vezes} vezes passa de {MAX_PASSOS_ABERTOS} passos. "
+                             "Diminua as repetições.")
+        for k in range(vezes):
+            if k and pausa:  # pausa entre uma vez e a próxima (não depois da última)
+                saida.append({"acao": "esperar", "segundos": pausa})
+            saida.extend(abertos)
+    return saida
 
 
 def ler_passos(caminho):
-    return ler_gravacao(caminho)["passos"]
+    """Os passos prontos para rodar: com as gravações de dentro já abertas."""
+    return expandir_passos(ler_gravacao(caminho)["passos"], (ref_do_arquivo(caminho),))
 
 
-def escrever_passos(caminho, passos, atalho=None, acao="replay"):
+def trocar_referencias(de, para):
+    """Uma gravação mudou de nome ou de pasta (ou a pasta mudou de nome): as outras que a usam como
+    passo passam a apontar para o lugar novo. de/para: (pasta, nome); nome None = a pasta inteira."""
+    for pasta, nomes in listar_gravacoes():
+        for nome in nomes:
+            caminho = arquivo_gravacao(pasta, nome)
+            try:
+                g = ler_gravacao(caminho)
+            except (OSError, ValueError):
+                continue
+            mudou = False
+            for p in g["passos"]:
+                if p.get("acao") == "gravacao" and p.get("pasta") == de[0] and de[1] in (None, p.get("nome")):
+                    p["pasta"] = para[0]
+                    if de[1] is not None:
+                        p["nome"] = para[1]
+                    mudou = True
+            if mudou:
+                try:
+                    escrever_passos(caminho, g["passos"], g["atalho"], g["acao"], g["editor"])
+                except OSError:
+                    pass
+
+
+def quem_usa(refs):
+    """[(nome, [gravações que a usam como passo])] para as gravações refs [(pasta, nome)]."""
+    refs = {tuple(r) for r in refs}
+    usos = {}
+    for pasta, nomes in listar_gravacoes():
+        for nome in nomes:
+            if (pasta, nome) in refs:
+                continue
+            try:
+                passos = ler_gravacao(arquivo_gravacao(pasta, nome))["passos"]
+            except (OSError, ValueError):
+                continue
+            for p in passos:
+                r = (p.get("pasta"), p.get("nome"))
+                if p.get("acao") == "gravacao" and r in refs and nome not in usos.setdefault(r[1], []):
+                    usos[r[1]].append(nome)
+    return [(k, v) for k, v in usos.items() if v]
+
+
+def escrever_passos(caminho, passos, atalho=None, acao="replay", editor=None):
+    """editor: posição dos blocos no editor de blocos. Sem ele, fica o que o arquivo já tinha."""
     os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    if editor is None:
+        try:
+            with open(caminho, encoding="utf-8-sig") as f:
+                antigo = json.load(f)
+            editor = antigo.get("editor") if isinstance(antigo, dict) else None
+        except (OSError, ValueError):
+            editor = None
+    dados = {"gravacao_painel_textos": 1, "passos": passos, "atalho": atalho, "acao": acao}
+    if isinstance(editor, dict):
+        dados["editor"] = editor
     tmp = caminho + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"gravacao_painel_textos": 1, "passos": passos, "atalho": atalho, "acao": acao}, f,
-                  ensure_ascii=False, indent=2)
+        json.dump(dados, f, ensure_ascii=False, indent=2)
     os.replace(tmp, caminho)
 
 
@@ -1088,7 +1230,7 @@ def achar_emulador(configurado="", adb=""):
 
 # ---------------------------------------------------------------- proxy do emulador
 
-ARQ_PROXIES = "proxies_lista.txt"  # um proxy por linha (ip:porta ou http://ip:porta; socks é ignorado)
+ARQ_PROXIES = "proxies_lista.txt"  # um proxy por linha (ip:porta, http://ip:porta ou socks5://ip:porta)
 
 
 def arquivo_proxies():
@@ -1124,19 +1266,232 @@ FONTES_PROXIES = (  # listas públicas de proxies HTTP grátis (texto, um ip:por
 MAX_PROXIES_ARQUIVO = 20000  # o arquivo não cresce para sempre: os HTTP mais antigos saem primeiro
 
 
+SOCKS = "socks5://"  # como a lista do painel guarda um proxy SOCKS5: socks5://ip:porta[:usuário:senha]
+
+
+def eh_socks(p):
+    """Este proxy é SOCKS5? (só com a pasta akmgen/, que sabe falar SOCKS5)"""
+    return bool(p) and p.lower().startswith(SOCKS)
+
+
 def proxy_http(linha):
-    """"ip:porta" de uma linha (aceita http://), ou None se for socks/inválida."""
+    """Proxy de uma linha, como "ip:porta" ou, com senha, "ip:porta:usuário:senha".
+    Aceita também http://, "usuário:senha@ip:porta" e "http://usuário:senha@ip:porta", e os SOCKS5
+    (socks5://ip:porta[:usuário:senha]), que voltam com o socks5:// na frente. None se a linha não servir."""
+    from urllib.parse import unquote
     l = linha.strip()
     low = l.lower()
-    if not l or l.startswith("#") or low.startswith("socks"):
+    if not l or l.startswith("#"):
         return None
+    socks = ""
+    if low.startswith("socks"):
+        # SOCKS5 passa pela ponte do painel (o Akmgen fala SOCKS5); SOCKS4 não dá.
+        if not akmgen or not low.startswith(("socks5://", "socks5h://", "socks://")):
+            return None
+        socks = SOCKS
+        l = l.split("://", 1)[1]
+        low = l.lower()
     for pref in ("http://", "https://"):
         if low.startswith(pref):
             l = l[len(pref):]
     l = l.split()[0] if l else l
-    if l.count(":") == 1 and l.split(":")[1].isdigit() and l.split(":")[0].count(".") == 3:
-        return l
-    return None
+    usuario = senha = ""
+    if "@" in l:  # usuário:senha@ip:porta (um "@" dentro da senha não conta: o fim tem de ser ip:porta)
+        cred, resto = l.rsplit("@", 1)
+        fim = resto.split(":")
+        if len(fim) == 2 and fim[1].isdigit() and fim[0].count(".") == 3:
+            usuario, _, senha = cred.partition(":")
+            usuario, senha = unquote(usuario), unquote(senha)
+            l = resto
+    partes = l.split(":")
+    if len(partes) >= 4 and not usuario:  # ip:porta:usuário:senha
+        usuario, senha, partes = partes[2], ":".join(partes[3:]), partes[:2]
+    if len(partes) != 2 or not partes[1].isdigit() or partes[0].count(".") != 3:
+        return None
+    return socks + f"{partes[0]}:{partes[1]}" + (f":{usuario}:{senha}" if usuario else "")
+
+
+def partes_proxy(p):
+    """"[socks5://]ip:porta[:usuário:senha]" -> (ip, porta, usuário, senha)."""
+    partes = (p[len(SOCKS):] if eh_socks(p) else p).split(":")
+    return partes[0], int(partes[1]), (partes[2] if len(partes) > 2 else ""), ":".join(partes[3:])
+
+
+def tem_senha(p):
+    return bool(p) and bool(partes_proxy(p)[2])
+
+
+def pela_ponte(p):
+    """Este proxy precisa da ponte do painel? (o Android não aceita senha nem SOCKS5)"""
+    return bool(p) and (tem_senha(p) or eh_socks(p))
+
+
+def url_proxy(p):
+    """Para o urllib: http://usuário:senha@ip:porta (a senha vai codificada). Não vale para SOCKS5."""
+    from urllib.parse import quote
+    ip, porta, usuario, senha = partes_proxy(p)
+    cred = f"{quote(usuario, safe='')}:{quote(senha, safe='')}@" if usuario else ""
+    return f"http://{cred}{ip}:{porta}"
+
+
+def mostra_proxy(p):
+    """Como o proxy aparece na tela e no erros.log: sem a senha."""
+    if not p:
+        return ""
+    ip, porta, usuario, _ = partes_proxy(p)
+    return f"{ip}:{porta}" + (" 🧦" if eh_socks(p) else "") + (" 🔒" if usuario else "")
+
+
+DNS_EMULADOR = (("O do PC (padrão)", ""), ("Cloudflare", "1.1.1.1,1.0.0.1"), ("Google", "8.8.8.8,8.8.4.4"),
+                ("Quad9", "9.9.9.9,149.112.112.112"))
+PORTA_PONTE = 8899  # a ponte do painel (ver PonteProxy) escuta nesta porta
+
+
+def alvo_do_pedido(metodo, alvo):
+    """(site, porta) do pedido que chegou na ponte: "CONNECT site:443" ou "GET http://site/caminho"."""
+    endereco = alvo.decode("utf-8", errors="replace")
+    if metodo.upper() != b"CONNECT":
+        endereco = endereco.split("://", 1)[-1].split("/")[0]
+    if ":" in endereco:
+        site, _, porta = endereco.rpartition(":")
+        if porta.isdigit():
+            return site, int(porta)
+    return endereco, 443 if metodo.upper() == b"CONNECT" else 80
+
+
+def pedido_relativo(primeira_linha):
+    """"GET http://site/x HTTP/1.1" -> "GET /x HTTP/1.1": falando direto com o site, o caminho vai sem o http://."""
+    partes = primeira_linha.split(b" ")
+    if len(partes) >= 2 and b"://" in partes[1]:
+        depois = partes[1].split(b"://", 1)[1]
+        barra = depois.find(b"/")
+        partes[1] = depois[barra:] if barra >= 0 else b"/"
+    return b" ".join(partes)
+
+
+class PonteProxy:
+    """Proxy HTTP sem senha, no PC, que repassa tudo a um proxy COM senha — ou a um SOCKS5.
+
+    O Android só aceita proxy "ip:porta" (sem usuário e senha, e nunca SOCKS). O celular usa a ponte e a
+    ponte põe o Proxy-Authorization em cada pedido ao proxy de verdade; com SOCKS5 (🧦) ela abre a conexão
+    pelo Akmgen e repassa os bytes. HTTPS passa por CONNECT (túnel, sem abrir nada).
+    Só aceita conexões do próprio PC e de redes internas (emulador), nunca de fora."""
+
+    def __init__(self, upstream, ip_escuta, porta=PORTA_PONTE):
+        import socket
+        self.upstream = upstream
+        self.ip_escuta, self.porta = ip_escuta, porta
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((ip_escuta, porta))
+        self.sock.listen(128)
+        self.ativa = True
+        threading.Thread(target=self._aceitar, daemon=True, name="ponte-proxy").start()
+
+    def trocar(self, upstream):
+        self.upstream = upstream  # as próximas conexões já vão para o proxy novo
+
+    def fechar(self):
+        self.ativa = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _aceitar(self):
+        import ipaddress
+        while self.ativa:
+            try:
+                cli, (origem, _) = self.sock.accept()
+            except OSError:
+                break
+            ip = ipaddress.ip_address(origem)
+            if not (ip.is_loopback or ip.is_private):
+                cli.close()
+                continue
+            threading.Thread(target=self._atender, args=(cli,), daemon=True).start()
+
+    def _atender(self, cli):
+        import socket
+        up = None
+        try:
+            cli.settimeout(30)
+            dados = b""
+            while b"\r\n\r\n" not in dados and len(dados) < 65536:
+                pedaco = cli.recv(8192)
+                if not pedaco:
+                    return
+                dados += pedaco
+            cab, _, resto = dados.partition(b"\r\n\r\n")
+            linhas = cab.split(b"\r\n")
+            metodo, alvo = (linhas[0].split(b" ") + [b"", b""])[:2]
+            ip, porta, usuario, senha = partes_proxy(self.upstream)
+            auth = b"Proxy-Authorization: Basic " + base64.b64encode(f"{usuario}:{senha}".encode())
+            if eh_socks(self.upstream):  # 🧦 SOCKS5: o Akmgen abre a conexão até o site
+                if not akmgen:  # sem a pasta akmgen/ não há como falar SOCKS5
+                    registrar("ponte: proxy SOCKS5 na lista, mas falta a pasta akmgen/")
+                    cli.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    return
+                site, porta_site = alvo_do_pedido(metodo, alvo)
+                try:
+                    up = akmgen.conectar_socks5(ip, porta, usuario, senha, site, porta_site, timeout=20)
+                except OSError as e:
+                    registrar(f"ponte SOCKS5: {mostra_proxy(self.upstream)} não chegou em {site} ({e})")
+                    cli.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    return
+                if metodo.upper() == b"CONNECT":
+                    cli.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                else:  # HTTP comum: o pedido vai com o caminho relativo e sem os cabeçalhos de proxy
+                    manter = [l for l in linhas[1:] if not l.lower().startswith((b"proxy-", b"connection:"))]
+                    up.sendall(b"\r\n".join([pedido_relativo(linhas[0]), *manter, b"Connection: close", b"", b""]) + resto)
+                cli.settimeout(None)
+                up.settimeout(None)
+                return self._repassar(cli, up)
+            up = socket.create_connection((ip, porta), timeout=20)
+            if metodo.upper() == b"CONNECT":
+                up.sendall(b"CONNECT " + alvo + b" HTTP/1.1\r\nHost: " + alvo + b"\r\n" + auth + b"\r\n\r\n")
+                resp = b""
+                while b"\r\n\r\n" not in resp and len(resp) < 65536:
+                    pedaco = up.recv(8192)
+                    if not pedaco:
+                        break
+                    resp += pedaco
+                cli.sendall(resp)  # o "200 Connection established" (ou o erro) volta para o celular
+                if b" 200" not in resp.split(b"\r\n", 1)[0]:
+                    return
+            else:  # HTTP comum: um pedido por conexão, com a senha posta aqui
+                manter = [l for l in linhas[1:] if not l.lower().startswith((b"proxy-", b"connection:"))]
+                up.sendall(b"\r\n".join([linhas[0], *manter, auth, b"Connection: close", b"", b""]) + resto)
+            cli.settimeout(None)
+            up.settimeout(None)
+            self._repassar(cli, up)
+        except OSError:
+            return
+        finally:
+            for s_ in (cli, up):
+                try:
+                    if s_:
+                        s_.close()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _repassar(cli, up):
+        """Leva os bytes de um lado para o outro até alguém fechar."""
+        import select
+        pares = {cli: up, up: cli}
+        while True:
+            prontos, _, erro = select.select(list(pares), [], list(pares), 300)
+            if erro or not prontos:
+                return
+            for s_ in prontos:
+                try:
+                    pedaco = s_.recv(65536)
+                except OSError:
+                    return
+                if not pedaco:
+                    return
+                pares[s_].sendall(pedaco)
 
 
 def baixar_proxies_gratis(avisar=lambda m: None):
@@ -1204,8 +1559,16 @@ def ip_pelo_proxy(proxy, timeout=6):
     """Testa o proxy pelo PC e devolve o IP público de saída, ou None se não funcionar."""
     import ipaddress
     import urllib.request
+    if eh_socks(proxy):  # o urllib não fala SOCKS5: quem testa é o Akmgen
+        ip = akmgen.testar_socks5(proxy, timeout=timeout) if akmgen else ""
+        if not ip or ip == meu_ip_real():
+            return None
+        try:
+            return ip if ipaddress.ip_address(ip).is_global else None
+        except ValueError:
+            return None
     abridor = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+        urllib.request.ProxyHandler({"http": url_proxy(proxy), "https": url_proxy(proxy)}))
     try:  # HTTPS: os apps (TikTok) usam HTTPS, e muito proxy grátis só passa HTTP
         with abridor.open("https://api.ipify.org", timeout=timeout) as r:
             ip = r.read(64).decode(errors="ignore").strip()
@@ -1214,6 +1577,138 @@ def ip_pelo_proxy(proxy, timeout=6):
     except Exception:
         return None
     return ip if ip != meu_ip_real() else None
+
+
+def ip_publico(proxy="", timeout=8):
+    """IP com que o emulador aparece na internet: o do proxy (testado pelo PC) ou, sem proxy, o do PC."""
+    import urllib.request
+    if eh_socks(proxy):
+        return akmgen.testar_socks5(proxy, timeout=timeout) if akmgen else ""
+    abridor = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": url_proxy(proxy), "https": url_proxy(proxy)} if proxy else {}))
+    try:
+        with abridor.open("https://api.ipify.org", timeout=timeout) as r:
+            return r.read(64).decode(errors="ignore").strip()
+    except Exception:
+        return ""
+
+
+def testar_um_proxy(proxy, timeout=8):
+    """{"ok", "ip", "ms"} de um proxy, testado pelo PC como os apps usam (HTTPS)."""
+    inicio = time.monotonic()
+    ip = ip_publico(proxy, timeout=timeout)
+    return {"ok": bool(ip), "ip": ip, "ms": int((time.monotonic() - inicio) * 1000) if ip else None}
+
+
+def testar_proxies(proxies, avisar=lambda m: None):
+    """Testa vários de uma vez; os que funcionam ganham o país (até 40, pelo limite do ip-api)."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(30, max(1, len(proxies)))) as ex:
+        res = dict(zip(proxies, ex.map(testar_um_proxy, proxies)))
+    bons = [p for p, r in res.items() if r["ok"]]
+    avisar(f"{len(bons)} de {len(proxies)} funcionam. Vendo o país de cada um…")
+    for p in bons[:40]:
+        g = geo_do_ip(res[p]["ip"], timeout=6)
+        res[p]["pais"] = g.get("countryCode") or ""
+        res[p]["lugar"] = ", ".join(x for x in (g.get("city"), g.get("country")) if x)
+    res_t = time.time()
+    for r in res.values():
+        r["quando"] = res_t
+    return res
+
+
+def geo_do_ip(ip, timeout=8):
+    """Cidade, região, país, fuso e provedor de um IP (ip-api.com; aproximado). {} se não der."""
+    import urllib.request
+    if not ip:
+        return {}
+    try:
+        url = f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,regionName,city,lat,lon,timezone,isp"
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            d = json.loads(r.read(4096).decode(errors="ignore"))
+        return d if d.get("status") == "success" else {}
+    except Exception:
+        return {}
+
+
+def imei_do_aparelho(sh):
+    """IMEI pelo serviço de telefonia. Emulador sem chip (Waydroid, AVD sem rádio) não tem: devolve ""."""
+    for cmd in (("service", "call", "iphonesubinfo", "1", "s16", "com.android.shell"),
+                ("service", "call", "iphonesubinfo", "1")):
+        saida = sh(*cmd)
+        texto = "".join(re.findall(r"'([^']*)'", saida)).replace(".", "").replace(" ", "")
+        if re.fullmatch(r"\d{14,16}", texto):
+            return texto
+    m = re.search(r"Device ID\s*=\s*(\d{14,16})", sh("dumpsys", "iphonesubinfo"))
+    return m.group(1) if m else ""
+
+
+def ler_aparelho(adb, proxy_painel=""):
+    """Tudo da aba Status: o que o emulador diz de si (adb) e o IP/lugar com que ele aparece na internet."""
+    d = {"lido_em": time.time(), "erro": ""}
+
+    def sh(*a):
+        try:
+            return adb.shell(*a, timeout=10).strip()
+        except AdbErro as e:
+            d["erro"] = d["erro"] or str(e)
+            return ""
+        except Exception:
+            return ""
+    prop = lambda nome: sh("getprop", nome)
+    d["android_id"] = sh("settings", "get", "secure", "android_id")
+    if d["erro"]:  # nem respondeu: sem emulador
+        return d
+    d["imei"] = imei_do_aparelho(sh)
+    ips = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/\d+", sh("ip", "-o", "-4", "addr", "show"))
+    d["ip_local"] = ", ".join(i for i in ips if not i.startswith("127."))
+    dns = [prop(f"net.dns{n}") for n in (1, 2)]
+    dns = [x for x in dns if x]
+    if not dns:  # Android 8+: o DNS fica no ConnectivityService
+        for bloco in re.findall(r"DnsAddresses: \[([^\]]*)\]", sh("dumpsys", "connectivity")):
+            dns += [x.strip().lstrip("/") for x in bloco.split(",") if x.strip()]
+    d["dns"] = ", ".join(dict.fromkeys(dns))
+    d["dns_privado"] = sh("settings", "get", "global", "private_dns_specifier")
+    d["fingerprint"] = prop("ro.build.fingerprint")
+    d["modelo"] = f"{prop('ro.product.manufacturer')} {prop('ro.product.model')}".strip()
+    d["android"] = prop("ro.build.version.release")
+    d["fuso"] = prop("persist.sys.timezone")
+    d["idioma"] = prop("persist.sys.locale") or prop("ro.product.locale")
+    px = sh("settings", "get", "global", "http_proxy")
+    d["proxy_celular"] = "" if px in ("", "null", ":0") else px
+    ponte = getattr(adb, "ponte", None)
+    d["pela_ponte"] = bool(ponte and d["proxy_celular"] == getattr(ponte, "no_celular", None))
+    if d["pela_ponte"]:
+        d["proxy_celular"] = ponte.upstream  # o celular usa a ponte do painel; o proxy de verdade é este
+    m = re.search(r"Location\[(\w+) (-?\d+[.,]\d+),(-?\d+[.,]\d+)", sh("dumpsys", "location"))
+    d["gps"] = f"{m.group(2)}, {m.group(3)} ({m.group(1)})" if m else ""
+    # Tempo ligado = uptime menos a hora em que o processo 1 (init) começou. No Waydroid o uptime é o do PC
+    # (o Android roda num contêiner); no emulador comum o init começa no zero e dá o mesmo que o uptime.
+    try:
+        uptime, stat = sh("cat", "/proc/uptime", "/proc/1/stat").split("\n", 1)
+        ticks = sh("getconf", "CLK_TCK")
+        inicio = int(stat.rsplit(")", 1)[1].split()[19]) / (int(ticks) if ticks.isdigit() else 100)
+        d["ligado_s"] = max(0.0, float(uptime.split()[0]) - inicio)
+    except (ValueError, IndexError):
+        d["ligado_s"] = None
+    proxy = d["proxy_celular"] or proxy_painel
+    d["ip_publico"] = ip_publico(proxy)
+    d["proxy_ok"] = bool(d["ip_publico"]) if proxy else None
+    d["geo"] = geo_do_ip(d["ip_publico"])
+    return d
+
+
+def duracao(seg):
+    """3725 -> "1 h 2 min"; 50 -> "50 s"."""
+    seg = int(seg or 0)
+    dias, seg = divmod(seg, 86400)
+    h, seg = divmod(seg, 3600)
+    m, s = divmod(seg, 60)
+    if dias:
+        return f"{dias} d {h} h"
+    if h:
+        return f"{h} h {m:02d} min"
+    return f"{m} min {s:02d} s" if m else f"{s} s"
 
 
 MESES_INGLES = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
@@ -1228,8 +1723,10 @@ def data_ingles(dia, mes, ano):
 def proxy_responde(proxy, timeout=8):
     """O proxy ainda deixa navegar? (diferente do ip_pelo_proxy, aceita proxy que não troca o IP)."""
     import urllib.request
+    if eh_socks(proxy):
+        return bool(akmgen and akmgen.testar_socks5(proxy, timeout=timeout))
     abridor = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+        urllib.request.ProxyHandler({"http": url_proxy(proxy), "https": url_proxy(proxy)}))
     for _ in range(2):  # duas chances: proxy grátis às vezes só demora
         try:
             with abridor.open("https://api.ipify.org", timeout=timeout) as r:  # HTTPS, como os apps
@@ -1416,9 +1913,10 @@ APPS_RELIGAR = ("com.android.vending",)
 # Só as animações de janela: a de animador (animator_duration_scale) fica ligada; com ela em 0 o TikTok entra
 # em "reduzir movimento" e páginas dele (como a verificação de segurança) podem não abrir.
 AJUSTES_LEVES = (("bluetooth_on", "0"), ("ble_scan_always_enabled", "0"), ("wifi_scan_always_enabled", "0"),
-                 ("window_animation_scale", "0"), ("transition_animation_scale", "0"))
+                 ("window_animation_scale", "0"), ("transition_animation_scale", "0"),
+                 ("animator_duration_scale", "0"), ("activity_manager_constants", "max_cached_processes=8"))
 # Sobe quando APPS_PESADOS ou AJUSTES_LEVES mudam: os aparelhos já deixados leves recebem a lista nova.
-VERSAO_LEVE = 3
+VERSAO_LEVE = 4
 
 
 def ajustar_config_ini(caminho, valores):
@@ -1459,12 +1957,17 @@ class Adb:
         self.cfg = cfg
         self.ui = ui  # fila de mensagens para a janela
         self.caminho = achar_adb(cfg.get("adb", ""))
+        if akmgen:
+            akmgen.definir_adb(self.caminho)  # o Akmgen fala com o celular pelo mesmo adb do painel
+        self.bateria = None  # akmgen.Bateria: a bateria simulada, quando está ligada
+        self.acelerometro = None  # akmgen.Acelerometro: a tremida de mão, quando está ligada
         self.waydroid = bool(LINUX and wd and wd.instalado())  # Linux: o "emulador" é o Waydroid
         self.serial_wd = None  # "IP:5555" do Waydroid quando ligado
         self.adbkb_ativo = False
         self.parar = threading.Event()  # interrompe o replay dos passos
         self.fila_cmd = queue.Queue()
         self.codigos = queue.Queue()  # código do e-mail que a pessoa põe na caixinha do painel (login)
+        self.ponte = None  # PonteProxy, quando o proxy em uso tem usuário e senha
         threading.Thread(target=self._loop, daemon=True).start()
 
     def avisar(self, msg, erro=False):
@@ -1602,8 +2105,14 @@ class Adb:
         return False
 
     def _executar(self, passos, esperar_primeiro):
-        passos = [p for p in passos if "acao" not in p]  # botões do painel: quem faz é o painel
+        # botões do painel: quem faz é o painel (só a pausa ⏱ Esperar fica aqui, junto dos toques)
+        passos = [p for p in passos if "acao" not in p or p["acao"] == "esperar"]
         for n, passo in enumerate(passos):
+            if passo.get("acao") == "esperar":
+                self.parar.wait(segundos_espera(passo))
+                if self.parar.is_set():
+                    return
+                continue
             if n or esperar_primeiro:
                 self._esperar(passo)
             if self.parar.is_set():
@@ -1949,9 +2458,94 @@ class Adb:
             except AdbErro as e:
                 registrar(f"Waydroid: não consegui {' '.join(cmd)} ({e})")
 
+    def _pasta_akmgen(self):
+        """Pasta dos scripts do Waydroid (fingerprint, bateria...): cfg "pasta_akmgen" ou ~/Documentos/Akmgen."""
+        pasta = os.path.expanduser(self.cfg.get("pasta_akmgen") or "~/Documentos/Akmgen")
+        return pasta if os.path.isdir(pasta) else ""
+
+    def _akmgen_antes(self):
+        """Waydroid desligado, antes de abrir (uma senha só, pelo pkexec):
+        - aparelho novo (akmgen_aparelho): aplicar-agora.sh sorteia fingerprint, serial, Android ID e DNS, limpa os
+          dados do TikTok e reinicia o container (o waydroid-net.sh sorteia o MAC e liga o proxy rotativo);
+        - proxy rotativo (akmgen_proxy): desligado, para o redsocks do Akmgen (internet direta ou o proxy do painel);
+          ligado e parado, liga de novo."""
+        pasta = self._pasta_akmgen()
+        if not pasta or not self.cfg.get("akmgen_ao_ligar", True):
+            return
+        script = os.path.join(pasta, "aplicar-agora.sh")
+        aparelho = self.cfg.get("akmgen_aparelho", True) and os.path.isfile(script)
+        proxy = "/usr/local/sbin/waydroid-proxy"
+        rodando = os.path.exists("/run/waydroid-redsocks.pid")
+        acao_proxy = ""
+        if os.path.isfile(proxy):
+            if not self.cfg.get("akmgen_proxy", True) and (aparelho or rodando):
+                acao_proxy = "stop"
+            elif self.cfg.get("akmgen_proxy", True) and not aparelho and not rodando:
+                acao_proxy = "start"
+        if not aparelho and not acao_proxy:
+            return
+        passos = (['bash "$1"'] if aparelho else []) + ([f'"$2" {acao_proxy} >/dev/null 2>&1; true'] if acao_proxy else [])
+        o_que = ["aparelho novo"] * aparelho + (["proxy rotativo " + ("desligado" if acao_proxy == "stop" else "ligado")]
+                                                 if acao_proxy else [])
+        self.avisar(f"Akmgen: {' e '.join(o_que)}… digite a senha se pedir.")
+        try:
+            r = subprocess.run(["pkexec", "bash", "-c", " && ".join(passos), "akmgen", script, proxy],
+                               capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            registrar(f"Akmgen: não rodou ({e})")
+            return self.avisar("Não consegui rodar os scripts do Akmgen. Ligando assim mesmo.", True)
+        if r.returncode in (126, 127):  # senha cancelada
+            registrar("Akmgen: cancelado na senha")
+            return self.avisar("Senha cancelada: ligando sem os scripts do Akmgen.", True)
+        if r.returncode:
+            registrar(f"Akmgen: saiu com {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+            return self.avisar("Os scripts do Akmgen deram erro (veja o erros.log). Ligando mesmo assim.", True)
+        # o modelo final só se sabe depois: o waydroid-fingerprint.service sorteia de novo quando o container sobe
+        registrar(f"Akmgen: {', '.join(o_que)}")
+        self.avisar(f"Akmgen: {' e '.join(o_que)}. Ligando o Waydroid…")
+
+    def _akmgen_depois(self, serial):
+        """Android ligado: os ajustes leves do waydroid-rapido.sh (menos a resolução: o painel usa a 1080×2400
+        das gravações) e o simulador de bateria (waydroid-bateria.sh, em segundo plano)."""
+        pasta = self._pasta_akmgen()
+        if not pasta or not self.cfg.get("akmgen_ao_ligar", True):
+            return subprocess.run(["pkill", "-f", "waydroid-bateria[.]sh"], capture_output=True)
+        for cmd in () if not self.cfg.get("akmgen_leve", True) else (
+                    ["settings", "put", "global", "window_animation_scale", "0"],
+                    ["settings", "put", "global", "transition_animation_scale", "0"],
+                    ["settings", "put", "global", "animator_duration_scale", "0"],
+                    ["settings", "put", "global", "activity_manager_constants", "max_cached_processes=8"]):
+            try:
+                self._rodar(["-s", serial, "shell", *cmd], timeout=10)
+            except AdbErro as e:
+                registrar(f"Akmgen: não consegui {' '.join(cmd)} ({e})")
+        try:
+            modelo = self._rodar(["-s", serial, "shell", "getprop", "ro.product.model"], timeout=10).strip()
+            registrar(f"Akmgen: aparelho em uso: {modelo}")
+        except AdbErro:
+            pass
+        bateria = os.path.join(pasta, "waydroid-bateria.sh")
+        subprocess.run(["pkill", "-f", "waydroid-bateria[.]sh"], capture_output=True)
+        if not self.cfg.get("akmgen_bateria", True):
+            try:  # volta a bateria de verdade (a do PC)
+                self._rodar(["-s", serial, "shell", "dumpsys", "battery", "reset"], timeout=10)
+            except AdbErro:
+                pass
+        elif os.path.isfile(bateria):
+            try:
+                with open("/tmp/waydroid-bateria.log", "w") as log:
+                    subprocess.Popen(["bash", bateria], stdout=log, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                registrar(f"Akmgen: simulador de bateria não abriu ({e})")
+
     def _ligar_waydroid(self, limite_s=240):
         st = wd.status()
         ja_ligado = wd.ligado(st) and (not wd.sessao_x11() or wd.weston_vivo())
+        if not ja_ligado and self._pasta_akmgen() and self.cfg.get("akmgen_ao_ligar", True):
+            if wd.ligado(st) and self.cfg.get("akmgen_aparelho", True):  # sessão ligada sem janela (Android travado): fecha antes, o script reinicia o container
+                subprocess.run(["waydroid", "session", "stop"], capture_output=True, timeout=60)
+            self._akmgen_antes()
         try:
             wd.abrir_janela()  # abre a janela; se a sessão estiver desligada, liga também
         except OSError as e:
@@ -1970,6 +2564,7 @@ class Adb:
                             self.ui.put(("emulador", "pronto", "O Waydroid já está ligado."))
                             return
                         self._ajustar_tela_waydroid(self.serial_wd)
+                        self._akmgen_depois(self.serial_wd)
                         if not self.cfg.get("waydroid_props") and wd.ajustar_props():
                             self.cfg["waydroid_props"] = True  # uma vez só; vale a partir da próxima vez
                             self.ui.put(("salvar",))
@@ -3686,6 +4281,8 @@ class Adb:
 
     def desligar_emuladores(self, espera=40):
         """Fecha todos os emuladores (adb emu kill; se não fecharem, mata o processo)."""
+        self.parar_bateria(devolver_real=False)  # o celular vai desligar: não há bateria para devolver
+        self.parar_acelerometro(deixar_parado=False)
         try:
             ligados = self._emuladores_adb()
         except AdbErro:
@@ -3773,13 +4370,8 @@ class Adb:
         except AdbErro as e:
             self.ui.put(("emulador", "falhou", str(e)))
 
-    def _config_leve(self, avd):
-        """Deixa o config.ini do aparelho leve (CONFIG_LEVE + RAM/núcleos/GPU do textos.json)."""
-        if not self.cfg.get("emulador_leve", True):
-            return
-        pasta = self.pasta_avd(avd)
-        if not pasta or not os.path.isfile(os.path.join(pasta, "config.ini")):
-            return
+    def _valores_leves(self):
+        """CONFIG_LEVE mais a memória, os núcleos e o vídeo escolhidos no ⚙."""
         valores = dict(CONFIG_LEVE)
         if int(self.cfg.get("ram_emulador_mb") or 0) > 0:
             valores["hw.ramSize"] = str(int(self.cfg["ram_emulador_mb"]))
@@ -3787,6 +4379,16 @@ class Adb:
             valores["hw.cpu.ncore"] = str(int(self.cfg["nucleos_emulador"]))
         if self.cfg.get("gpu_emulador"):
             valores["hw.gpu.mode"] = str(self.cfg["gpu_emulador"])
+        return valores
+
+    def _config_leve(self, avd):
+        """Deixa o config.ini do aparelho leve (CONFIG_LEVE + RAM/núcleos/GPU do textos.json)."""
+        if not self.cfg.get("emulador_leve", True):
+            return
+        pasta = self.pasta_avd(avd)
+        if not pasta or not os.path.isfile(os.path.join(pasta, "config.ini")):
+            return
+        valores = self._valores_leves()
         try:
             if ajustar_config_ini(os.path.join(pasta, "config.ini"), valores):
                 registrar(f"emulador {avd}: config.ini deixado leve")
@@ -3823,6 +4425,152 @@ class Adb:
         self.ui.put(("salvar",))
         registrar(f"emulador {avd}: animações e Bluetooth desligados, apps pesados desativados")
 
+    # --- Akmgen no emulador do Android Studio (pasta akmgen/): aparelho novo e bateria simulada.
+    # No Waydroid quem faz isto são os scripts .sh (_akmgen_antes / _akmgen_depois).
+
+    def _akmgen_emulador(self, serial):
+        """Celular acabou de ligar: identidade nova (se o ⚙ pedir) e bateria simulada."""
+        if not akmgen or self.waydroid:
+            return
+        if self.cfg.get("emu_aparelho_novo"):
+            try:
+                self.aparelho_novo(serial, avisar_fim=False)
+            except AdbErro as e:
+                self.avisar(f"Não consegui trocar o aparelho: {e}", erro=True)
+            except Exception:
+                registrar("Akmgen: aparelho novo falhou", sys.exc_info())
+        try:
+            self.cuidar_bateria(serial)
+        except Exception:
+            registrar("Akmgen: bateria simulada falhou", sys.exc_info())
+        try:
+            self.cuidar_acelerometro(serial)
+        except Exception:
+            registrar("Akmgen: acelerômetro falhou", sys.exc_info())
+
+    def aparelho_novo(self, serial=None, avisar_fim=True):
+        """📱 Aparelho novo: modelo, número de série e Android ID novos (akmgen/fingerprint.py).
+
+        Na imagem com Play Store o Android não deixa trocar o modelo; aí só o Android ID muda, e o
+        painel diz isso numa frase. Não apaga os dados do TikTok (isso é o botão ♻)."""
+        if not akmgen:
+            raise AdbErro("Falta a pasta akmgen/ ao lado do painel.")
+        serial = serial or self._serial()
+        try:
+            r = akmgen.aparelho_novo(serial, pedido=self.cfg.get("emu_marca") or "",
+                                     ultimo=self.cfg.get("emu_aparelho_ultimo") or "",
+                                     avisar=self.avisar)
+        except akmgen.AkmgenErro as e:
+            raise AdbErro(str(e))
+        self.cfg["emu_aparelho_ultimo"] = r["perfil"]
+        self.ui.put(("salvar",))
+        registrar(f"Akmgen: aparelho novo -> {r['modelo']}"
+                  f" ({'modelo e Android ID' if r['props'] else 'só o Android ID'})")
+        if avisar_fim:
+            self.avisar(akmgen.resumo(r), erro=bool(r["aviso"]))
+        self.ui.put(("aparelho_novo", r))
+        return r
+
+    def cuidar_bateria(self, serial=None):
+        """🔋 Liga ou desliga a bateria simulada conforme o ⚙ (akmgen/bateria.py, numa thread)."""
+        if not akmgen or self.waydroid:
+            return
+        if not self.cfg.get("emu_bateria", True):
+            return self.parar_bateria()
+        serial = serial or self._serial()
+        if self.bateria and self.bateria.viva and self.bateria.serial == serial:
+            return  # já está rodando neste celular
+        self.parar_bateria(devolver_real=False)
+        self.bateria = akmgen.Bateria(serial, avisar=self.avisar)
+        self.bateria.comecar()
+        registrar(f"Akmgen: bateria simulada ligada ({serial})")
+
+    def parar_bateria(self, devolver_real=True):
+        """Para a simulação. devolver_real=True põe de volta a bateria de verdade (a do PC)."""
+        if self.bateria:
+            self.bateria.parar(devolver_real=devolver_real)
+            self.bateria = None
+            registrar("Akmgen: bateria simulada parada" + (" (bateria real de volta)" if devolver_real else ""))
+
+    def cuidar_acelerometro(self, serial=None):
+        """🎢 Liga ou desliga a tremida de mão (±0,5 g) conforme o ⚙ (akmgen/acelerometro.py, numa thread)."""
+        if not akmgen or self.waydroid:  # no Waydroid é o waydroid-sensord
+            return
+        if not self.cfg.get("emu_acelerometro", True):
+            return self.parar_acelerometro()
+        serial = serial or self._serial()
+        if self.acelerometro and self.acelerometro.viva and self.acelerometro.serial == serial:
+            return
+        self.parar_acelerometro(deixar_parado=False)
+        if self.cfg.get("tela_fixa", True):  # com a mão "tremendo", o Android poderia girar a tela sozinho
+            for cmd in (["settings", "put", "system", "accelerometer_rotation", "0"],
+                        ["settings", "put", "system", "user_rotation", "0"]):
+                try:
+                    self._rodar(["-s", serial, "shell", *cmd], timeout=10)
+                except AdbErro:
+                    pass
+        try:
+            ruido = min(max(float(self.cfg.get("emu_acel_ruido_g", 0.5)), 0.0), 2.0)
+        except (TypeError, ValueError):
+            ruido = 0.5
+        self.acelerometro = akmgen.Acelerometro(serial, ruido_g=ruido)
+        self.acelerometro.comecar()
+        registrar(f"Akmgen: acelerômetro com tremida ±{ruido:g} g ligado ({serial})")
+
+    def parar_acelerometro(self, deixar_parado=True):
+        """Para a tremida. deixar_parado=True deixa só a gravidade no emulador (sem ruído)."""
+        if self.acelerometro:
+            self.acelerometro.parar(deixar_parado=deixar_parado)
+            registrar(f"Akmgen: acelerômetro parado ({self.acelerometro.enviadas} leituras, "
+                      f"pelo {self.acelerometro.modo or '?'})")
+            self.acelerometro = None
+
+    def criar_celular(self):
+        """📲 Cria o celular virtual do painel quando não existe nenhum (akmgen/setup_emulador.py)."""
+        if not akmgen:
+            raise AdbErro("Falta a pasta akmgen/ ao lado do painel.")
+        try:
+            nome = akmgen.criar_aparelho(
+                adb=self.caminho, avisar=self.avisar,
+                ajustar_config=lambda c: ajustar_config_ini(c, self._valores_leves()))
+        except akmgen.AkmgenErro as e:
+            raise AdbErro(str(e))
+        self.cfg["avd"] = nome
+        self.ui.put(("salvar",))
+        self.buscar_avds()
+        self.avisar(f"📲 Celular virtual \"{nome}\" criado. Agora clique em Ligar emulador.")
+
+    def aparelho_novo_de_verdade(self, avd=None):
+        """📱 Aparelho novo de verdade: reinstala o emulador do zero e põe o TikTok e o Studio de volta.
+
+        Na imagem com Play Store é o único jeito de o TikTok ver outro Android ID (desde o Android 8 cada
+        app tem o seu, e ele só muda com o aparelho zerado). Depois do wipe a Play Store fica sem conta,
+        então os apps voltam pelos instaladores da pasta apps (o painel confere antes de apagar)."""
+        try:
+            faltando = [nome_app(p) for p in APPS_RESET if not achar_instalador(p)]
+            if faltando:  # confere de novo aqui: a pasta pode ter mudado depois da pergunta
+                raise AdbErro("Não achei o instalador de " + " e ".join(faltando) + ". Ponha o .apk/.xapk na "
+                              "pasta apps antes: depois de zerar, a Play Store fica sem conta.")
+            self.reinstalar_emulador(avd)  # avisa ("emulador", "pronto"/"falhou") sozinho
+            try:
+                serial = self._serial(novo=True)
+                ligou = self._rodar(["-s", serial, "shell", "getprop", "sys.boot_completed"], timeout=10).strip() == "1"
+            except AdbErro:
+                ligou = False
+            if ligou:
+                registrar("aparelho novo de verdade: emulador zerado, reinstalando o TikTok e o Studio")
+                if akmgen and not self.cfg.get("emu_aparelho_novo"):  # ligado no ⚙, isso já rodou ao ligar
+                    try:
+                        self.aparelho_novo(serial, avisar_fim=False)  # número novo (e modelo, se a imagem deixar)
+                    except AdbErro as e:
+                        registrar(f"aparelho novo de verdade: Akmgen não rodou ({e})")
+                self.resetar_apps(APPS_RESET, True)  # avisa ("apps_resetados") sozinho, dando certo ou não
+                return
+            # não ligou: o reinstalar_emulador já disse o motivo no rodapé
+        except AdbErro as e:
+            self.ui.put(("emulador", "falhou", str(e)))
+        self.ui.put(("apps_resetados", [], True))  # não chegou a reinstalar: o painel fica livre de novo
+
     def _ligar_emulador(self, avd, extra_args=(), limite_s=240, aviso=None):
         if self.waydroid:
             return self._ligar_waydroid(limite_s)
@@ -3856,6 +4604,9 @@ class Adb:
                 hw += ["-cores", str(int(self.cfg["nucleos_emulador"]))]
             if self.cfg.get("gpu_emulador"):
                 hw += ["-gpu", str(self.cfg["gpu_emulador"])]
+            dns = re.sub(r"[^0-9.,]", "", str(self.cfg.get("dns_emulador") or ""))
+            if dns:
+                hw += ["-dns-server", dns]
             if self.cfg.get("emulador_leve", True):
                 hw.append("-no-boot-anim")  # pula a animação do logo: liga mais rápido
             proc = subprocess.Popen([emu, "-avd", avd, *hw, *extra_args], stdin=subprocess.DEVNULL,
@@ -3885,6 +4636,7 @@ class Adb:
         """Android acabou de ligar: deixa leve e abre o app escolhido."""
         self.adbkb_ativo = False  # aparelho novo: confere o teclado de novo no modo Digitar
         self._android_leve(avd, serial)
+        self._akmgen_emulador(serial)  # 📱 aparelho novo e 🔋 bateria simulada (pasta akmgen/)
         texto = f"{ligado}. Toque na caixa de texto do jogo e clique numa mensagem."
         app = self.cfg.get("app_ao_ligar")
         if app:
@@ -3903,32 +4655,76 @@ class Adb:
     # --- proxy (IP) do emulador: settings global http_proxy
 
     def proxy_no_emulador(self):
+        """O proxy em uso. Se o celular aponta para a ponte do painel, devolve o proxy (com senha) por trás dela."""
         atual = self.shell("settings", "get", "global", "http_proxy").strip()
-        return "" if atual in ("", "null", ":0") else atual
+        atual = "" if atual in ("", "null", ":0") else atual
+        if atual and self.ponte and atual == self.ponte.no_celular:
+            return self.ponte.upstream
+        return atual
+
+    def _onde_ponte(self):
+        """(ip onde a ponte escuta no PC, endereço do PC visto pelo celular)."""
+        if not self.waydroid:  # emulador do Android Studio (Windows ou Linux): 10.0.2.2 é o 127.0.0.1 do PC
+            return "127.0.0.1", "10.0.2.2"
+        m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", self.shell("ip", "route"))
+        gw = m.group(1) if m else ""
+        if not gw or gw.startswith("10.0.2."):  # emulador do Android Studio: 10.0.2.2 é o 127.0.0.1 do PC
+            return "127.0.0.1", "10.0.2.2"
+        return gw, gw  # Waydroid e outros: o gateway do celular é o próprio PC
+
+    def _ligar_ponte(self, proxy):
+        if self.ponte and self.ponte.ativa:
+            self.ponte.trocar(proxy)
+            return self.ponte.no_celular
+        escuta, no_pc = self._onde_ponte()
+        try:
+            ponte = PonteProxy(proxy, escuta)
+        except OSError:  # o endereço não é do PC (outro emulador): escuta em todas, só aceita redes internas
+            try:
+                ponte = PonteProxy(proxy, "0.0.0.0")
+            except OSError as e:
+                raise AdbErro(f"Não consegui abrir a ponte do proxy na porta {PORTA_PONTE}: {e}")
+        ponte.no_celular = f"{no_pc}:{PORTA_PONTE}"
+        self.ponte = ponte
+        registrar(f"ponte do proxy aberta em {escuta}:{PORTA_PONTE} (celular usa {ponte.no_celular})")
+        return ponte.no_celular
+
+    def _desligar_ponte(self):
+        if self.ponte:
+            self.ponte.fechar()
+            self.ponte = None
+
+    def retomar_ponte(self, proxy):
+        """Painel aberto de novo com um proxy com senha em uso: a ponte volta a funcionar na mesma porta."""
+        if not pela_ponte(proxy) or self.ponte:
+            return
+        try:
+            atual = self.shell("settings", "get", "global", "http_proxy").strip()
+            if atual.endswith(f":{PORTA_PONTE}"):
+                self._ligar_ponte(proxy)
+        except AdbErro:
+            pass
 
     def _aplicar_proxy(self, proxy):
-        self.shell("settings", "put", "global", "http_proxy", proxy)
+        if pela_ponte(proxy):  # o Android não aceita senha nem SOCKS5: o celular usa a ponte do painel
+            no_celular = self._ligar_ponte(proxy)
+        else:
+            self._desligar_ponte()
+            no_celular = proxy
+        self.shell("settings", "put", "global", "http_proxy", no_celular)
         if self.proxy_no_emulador() != proxy:
             raise AdbErro("O emulador não aceitou o proxy.")
 
     def trocar_proxy(self, salvos, atual="", aleatorio=False, renovar=False, baixar=False):
-        """Roda numa thread própria. Testa os proxies salvos (a partir do seguinte ao atual);
-        se nenhum funcionar, busca novos no proxies_lista.txt e, se ainda faltar, baixa da internet.
-        baixar=True: baixa as listas grátis primeiro. Manda ("proxy", "ok", proxy, ip, lista)
-        ou ("proxy", "falhou", msg)."""
+        """Roda numa thread própria. Testa os proxies da lista (a partir do seguinte ao atual) e põe o
+        primeiro que responder. Só usa a lista da aba Proxies (os grátis da internet saíram; renovar e
+        baixar ficaram só para gravações antigas e fazem o mesmo que trocar). Manda ("proxy", "ok", proxy,
+        ip, lista) ou ("proxy", "falhou", msg). Os que não respondem continuam na lista."""
         try:
             self._serial()  # confere o emulador antes de perder tempo testando
-            excluir = set(salvos) | {atual}
-            if baixar:
-                novos = self._baixar_e_testar(excluir)
-                if not novos:
-                    raise AdbErro("Baixei as listas, mas nenhum proxy grátis funcionou agora. "
-                                  "Tente de novo daqui a pouco.")
-                p, ip = novos[0]
-                self._aplicar_proxy(p)
-                return self.ui.put(("proxy", "ok", p, ip, [x for x, _ in novos]))
-            vivos = [] if renovar else list(salvos)
-            ordem = list(vivos)
+            if not salvos:
+                raise AdbErro("Não há proxies na lista. Adicione os seus na aba Proxies (+ Adicionar meus).")
+            ordem = list(salvos)
             if aleatorio:
                 secrets.SystemRandom().shuffle(ordem)
             elif atual in ordem:
@@ -3937,25 +4733,13 @@ class Adb:
             if len(ordem) > 1 and ordem[0] == atual:
                 ordem.append(ordem.pop(0))  # sorteio: tenta trocar de verdade
             for p in ordem:
-                self.avisar(f"Testando o proxy {p}…")
+                self.avisar(f"Testando o proxy {mostra_proxy(p)}…")
                 ip = ip_pelo_proxy(p)
                 if ip:
                     self._aplicar_proxy(p)
-                    return self.ui.put(("proxy", "ok", p, ip, vivos))
-                vivos.remove(p)  # morreu: sai da lista
-            try:
-                novos = self.buscar_proxies(excluir=excluir)
-            except AdbErro:
-                novos = []  # arquivo sem proxies: baixa da internet
-            if not novos:
-                self.avisar(f"Nenhum proxy do {ARQ_PROXIES} funcionou. Baixando novos da internet…")
-                novos = self._baixar_e_testar(excluir)
-            if not novos:
-                raise AdbErro("Nenhum proxy funcionou agora, nem os baixados da internet. "
-                              "Tente de novo daqui a pouco.")
-            p, ip = novos[0]
-            self._aplicar_proxy(p)
-            self.ui.put(("proxy", "ok", p, ip, [x for x, _ in novos]))
+                    return self.ui.put(("proxy", "ok", p, ip, list(salvos)))
+            raise AdbErro("Nenhum proxy da lista respondeu agora. Teste na aba Proxies (⟳ Testar todos) "
+                          "ou adicione outros.")
         except AdbErro as e:
             self.ui.put(("proxy", "falhou", str(e)))
         except Exception as e:
@@ -4006,12 +4790,30 @@ class Adb:
             ex.shutdown(wait=False, cancel_futures=True)
         return bons
 
+    def usar_proxy(self, proxy, salvos):
+        """Thread: põe no emulador o proxy escolhido na aba Proxies, se ele funcionar."""
+        try:
+            self._serial()
+            self.avisar(f"Testando o proxy {mostra_proxy(proxy)}…")
+            ip = ip_publico(proxy)
+            if not ip:
+                raise AdbErro(f"O proxy {proxy} não respondeu agora. Escolha outro.")
+            self._aplicar_proxy(proxy)
+            lista = list(salvos) if proxy in salvos else [proxy] + list(salvos)  # a lista não muda de ordem
+            self.ui.put(("proxy", "ok", proxy, ip, lista))
+        except AdbErro as e:
+            self.ui.put(("proxy", "falhou", str(e)))
+        except Exception as e:
+            registrar("ERRO ao usar o proxy escolhido", sys.exc_info())
+            self.ui.put(("proxy", "falhou", f"Erro inesperado: {e} (detalhes em erros.log)"))
+
     def _tirar_proxy(self):
         """Apaga o proxy de vez. (Antes gravava ":0", que o TikTok pode ler como um proxy na porta 0 e não carregar a página
         de verificação de segurança do app.)"""
         for chave in ("http_proxy", "global_http_proxy_host", "global_http_proxy_port",
                       "global_http_proxy_exclusion_list", "global_proxy_pac_url"):
             self.shell("settings", "delete", "global", chave)
+        self._desligar_ponte()
 
     def remover_proxy(self):
         self._tirar_proxy()
@@ -4121,7 +4923,7 @@ class Adb:
             self._tirar_proxy()
         except AdbErro:
             return
-        registrar(f"proxy {atual} parou de funcionar: tirado do emulador (voltou à internet do PC)")
+        registrar(f"proxy {mostra_proxy(atual)} parou de funcionar: tirado do emulador (voltou à internet do PC)")
         self.ui.put(("proxy", "caiu", atual))
 
     def ver_proxy(self):
@@ -4155,7 +4957,7 @@ def pedir_api(api, token, caminho, dados=None, timeout=10):
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise ApiErro("token inválido", auth=True)
+            raise ApiErro("chave inválida", auth=True)
         if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 530):  # 530 = túnel da Cloudflare desligado
             raise ApiErro(f"servidor de e-mails desligado (erro {e.code}). "
                           "Avise quem cuida do servidor. O painel tenta de novo sozinho.")
@@ -4408,10 +5210,17 @@ class Painel:
         self.status_txt = "Toque na caixa de texto do emulador e clique numa mensagem."
         self.status_tipo = "info"
         self.familia = self._escolher_fonte()
+        self.aberto_em = time.time()  # aba Status: há quanto tempo o painel está aberto
 
-        root.title("Textos prontos")
+        root.title("Painel")
         root.attributes("-topmost", True)
-        root.minsize(280, 320)
+        root.minsize(340, 420)
+        if not self.cfg.get("janela_unica"):  # uma vez: as duas janelas viraram uma, com Mensagens na 1ª aba
+            self.cfg["janela_unica"] = True
+            self.cfg["aba_direita"] = "mensagens"
+            m = re.match(r"(\d+)x(\d+)(.*)", self.cfg.get("geometria") or "")
+            if m and int(m.group(1)) < 380:  # as abas pedem um pouco mais de largura
+                self.cfg["geometria"] = f"380x{m.group(2)}{m.group(3)}"
         try:
             root.geometry(self.cfg["geometria"] or "380x600")
         except tk.TclError:
@@ -4440,11 +5249,8 @@ class Painel:
         self.conferir_acoes()
         if self.cfg.get("email_token"):
             self.conectar_email()
-        if tudo:
-            self.cfg["painel_gravacoes"] = True
         self.construir()
-        if self.cfg.get("painel_gravacoes"):
-            self.pg = PainelGravacoes(self)
+        self.pg = PainelGravacoes(self)  # as outras abas (Gravações, E-mails, Contas…), na mesma janela
         self.registrar_atalhos()
         if WINDOWS or X11:
             try:
@@ -4513,6 +5319,9 @@ class Painel:
                     self.salvar()
                 elif msg[0] == "avds":
                     self.avds = msg[1]
+                elif msg[0] == "aparelho_novo":  # 📱 identidade nova: a aba 📱 Status mostra os dados novos
+                    if self.pg and self.cfg.get("aba_direita") == "status":
+                        self.pg.construir()
                 elif msg[0] == "apps":
                     self.apps = msg[1]
                 elif msg[0] == "emulador":
@@ -4596,6 +5405,10 @@ class Painel:
                     self.erro_emails(msg[1], msg[2])
                 elif msg[0] == "email_ping" and self.pg:
                     self.pg.resposta_conexao(*msg[1:])
+                elif msg[0] == "proxies_testados" and self.pg:
+                    self.pg.proxies_testados(msg[1])
+                elif msg[0] == "aparelho" and self.pg:
+                    self.pg.aparelho_lido(msg[1])
                 elif msg[0] == "empresa" and self.pg:
                     self.pg.empresa_lida(*msg[1:])
                 elif msg[0] == "empresa_form":
@@ -4796,7 +5609,7 @@ class Painel:
     def sortear_bio(self):
         bios = bios_de(self.cfg)
         if not bios:
-            self.status("Não há frases de bio. Crie na aba Bio.", "erro")
+            self.status("Não há frases de bio. Crie em Cadastro → Bio.", "erro")
             return None
         frase = secrets.choice([b for b in bios if b != self.ultima_bio] or bios)
         self.colar_bio(frase)
@@ -4836,7 +5649,7 @@ class Painel:
             if bios:
                 self.colar_bio(secrets.choice([b for b in bios if b != self.ultima_bio] or bios), campo="bio")
             else:
-                self.status("Não há frases de bio. Crie na aba Bio.", "erro")
+                self.status("Não há frases de bio. Crie em Cadastro → Bio.", "erro")
 
     # --- curtir automático (F7 liga e desliga)
 
@@ -5016,6 +5829,9 @@ class Painel:
         m.add_separator()
         m.add_command(label="Desinstalar e reinstalar o emulador (wipe data + cold boot)…",
                       command=self.reinstalar_emulador)
+        if not self.adb.waydroid:
+            m.add_command(label="📱 Aparelho novo de verdade (zera e reinstala o TikTok)…",
+                          command=self.aparelho_novo_de_verdade)
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() - 10)
 
     # --- proxy (IP) do emulador
@@ -5032,6 +5848,18 @@ class Painel:
         self.anotar("proxy_remover")
         self.adb.agendar(self.adb.remover_proxy)
 
+    def usar_proxy(self, proxy):
+        """Aba Proxies: clicou num proxy da lista."""
+        if self.trocando_proxy:
+            self.status("Já estou trocando o proxy. Espere terminar.", "erro")
+            return
+        self.trocando_proxy = True
+        self.atualizar_botao_proxy()
+        self.status(f"Pondo o proxy {mostra_proxy(proxy)} no emulador…")
+        threading.Thread(target=self.adb.usar_proxy, args=(proxy, list(self.cfg["proxies"])), daemon=True).start()
+        if self.pg and self.cfg.get("aba_direita") == "proxies":
+            self.pg.construir()
+
     def trocar_proxy(self, aleatorio=False, renovar=False, baixar=False):
         if self.trocando_proxy:
             self.status("Já estou trocando o proxy. Espere terminar.", "erro")
@@ -5040,6 +5868,8 @@ class Painel:
         self.trocando_proxy = True
         self.atualizar_botao_proxy()
         self.status("Baixando proxies grátis da internet…" if baixar else "Trocando o proxy do emulador…")
+        if self.pg and self.cfg.get("aba_direita") == "proxies":
+            self.pg.construir()
         threading.Thread(target=self.adb.trocar_proxy, daemon=True,
                          args=(list(self.cfg["proxies"]), self.cfg["proxy_atual"], aleatorio, renovar,
                                baixar)).start()
@@ -5047,6 +5877,10 @@ class Painel:
 
     def _vigiar_proxy(self):
         """Thread: a cada minuto confere se o proxy do emulador ainda funciona (tira se morreu)."""
+        try:
+            self.adb.retomar_ponte(self.cfg.get("proxy_atual") or "")  # proxy com senha: a ponte volta
+        except Exception:
+            registrar("ERRO ao retomar a ponte do proxy", sys.exc_info())
         time.sleep(15)
         while True:
             if not self.trocando_proxy:
@@ -5069,17 +5903,10 @@ class Painel:
         m = self.novo_menu()
         m.add_command(label="Próximo proxy", command=self.trocar_proxy)
         m.add_command(label="Proxy aleatório", command=lambda: self.trocar_proxy(aleatorio=True))
-        m.add_command(label="Baixar proxies grátis da internet e trocar",
-                      command=lambda: self.trocar_proxy(baixar=True))
-        m.add_command(label=f"Buscar proxies novos no {ARQ_PROXIES}", command=lambda: self.trocar_proxy(renovar=True))
         m.add_separator()
         m.add_command(label="Ver o proxy do emulador", command=lambda: self.adb.agendar(self.adb.ver_proxy))
         m.add_command(label="Remover proxy (voltar ao IP normal)",
                       command=self.remover_proxy_botao)
-        m.add_separator()
-        caminho = arquivo_proxies()
-        m.add_command(label=f"Abrir o {ARQ_PROXIES}" + ("" if caminho else "  (não encontrado)"),
-                      command=lambda: self.abrir_arquivo(caminho), state="normal" if caminho else "disabled")
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() - 10)
 
     def abrir_arquivo(self, caminho):
@@ -5229,7 +6056,7 @@ class Painel:
             _, _, proxy, ip, lista = msg
             self.cfg["proxies"], self.cfg["proxy_atual"] = lista, proxy
             self.salvar()
-            self.status(f"Proxy trocado: {proxy} → IP {ip}. Reinicie o app para valer.", "ok")
+            self.status(f"Proxy trocado: {mostra_proxy(proxy)} → IP {ip}. Reinicie o app para valer.", "ok")
         elif msg[1] == "falhou":
             self.status(msg[2], "erro")
         elif msg[1] == "removido":
@@ -5239,25 +6066,27 @@ class Painel:
         elif msg[1] == "caiu":
             self.cfg["proxy_atual"] = ""
             self.salvar()
-            self.status(f"O proxy {msg[2]} parou e o emulador ficou sem internet. Tirei o proxy: "
+            self.status(f"O proxy {mostra_proxy(msg[2])} parou e o emulador ficou sem internet. Tirei o proxy: "
                         "agora ele usa a internet do PC.", "ok")
         elif msg[1] == "info":
-            self.status(f"Proxy no emulador: {msg[2] or 'nenhum (IP normal)'}.", "ok")
+            self.status(f"Proxy no emulador: {mostra_proxy(msg[2]) or 'nenhum (IP normal)'}.", "ok")
             if msg[2] != self.cfg["proxy_atual"]:
                 self.cfg["proxy_atual"] = msg[2]
                 self.salvar()
         self.atualizar_botao_proxy()
+        if self.pg and self.cfg.get("aba_direita") == "proxies":
+            self.pg.construir()
 
     def atualizar_botao_proxy(self):
         b = getattr(self, "btn_proxy", None)
         if not b or not b.winfo_exists():
             return
         if self.trocando_proxy:
-            texto = "🌐 Trocando o proxy…"
+            texto = "🌐 Trocando…"
         elif self.cfg["proxy_atual"]:
-            texto = f"🌐 Trocar proxy · {self.cfg['proxy_atual'].split(':')[0]}"
+            texto = f"🌐 {self.cfg['proxy_atual'].split(':')[0]}{' 🔒' if tem_senha(self.cfg['proxy_atual']) else ''}"  # o IP em uso; clicar troca
         else:
-            texto = "🌐 Trocar proxy (IP do emulador)"
+            texto = "🌐 Proxy"
         b.label.configure(text=texto)
 
     def reinstalar_emulador(self):
@@ -5335,7 +6164,10 @@ class Painel:
             if not getattr(self, "_avisou_atalhos", False):  # só uma vez: as teclas ainda valem com o painel em foco
                 self._avisou_atalhos = True
                 registrar(f"atalhos globais indisponíveis: {e}")
-                self.status(f"Teclas só com o painel em foco ({e}).", "erro")
+                # o detalhe técnico fica no erros.log; na tela, uma frase só
+                self.status("As teclas F só funcionam com o painel em foco. Para valerem sempre, rode o "
+                            "instalador de novo." if isinstance(e, PermissionError)
+                            else "As teclas F só funcionam com o painel em foco.", "erro")
             return
         if self.atalhos.falhas:
             self.status("Teclas em uso por outro programa: " + ", ".join(self.atalhos.falhas), "erro")
@@ -5411,10 +6243,7 @@ class Painel:
             time.sleep(3)
 
     def janelas_proprias(self):
-        janelas = [(self.root, int(self.root.wm_frame(), 16))]
-        if self.pg:
-            janelas.append((self.pg.win, int(self.pg.win.wm_frame(), 16)))
-        return janelas
+        return [(self.root, int(self.root.wm_frame(), 16))]  # uma janela só (as abas estão dentro dela)
 
     # --- ligar o emulador
 
@@ -5502,6 +6331,7 @@ class Painel:
             janela.geometry(f"{largura}x{altura}+{x_ext}+{y_ext}")
 
     def atualizar_pilula(self, estado):
+        self.estado_pilula = estado  # o topo é redesenhado ao trocar de aba: o selo novo nasce já certo
         p = getattr(self, "pilula", None)
         if not p or not p.winfo_exists() or getattr(p, "estado", None) == estado:
             return
@@ -5557,25 +6387,19 @@ class Painel:
         self.salvar()
 
     def mostrar_gravacoes(self):
-        if not self.pg:
-            self.pg = PainelGravacoes(self)
-        self.cfg["painel_gravacoes"] = True
-        self.salvar()
-        self.status("Painel de gravações aberto.")
+        """Antes abria a janela de gravações; agora ela é uma aba."""
+        if self.pg and self.cfg.get("aba_direita") == "mensagens":
+            self.pg.mudar_aba("gravacoes")
 
     def esconder_gravacoes(self):
         if self.pg:
-            self.pg.fechar()
-            self.pg = None
-        self.cfg["painel_gravacoes"] = False
-        self.salvar()
-        self.status("Painel de gravações escondido. Para mostrar de novo: ⚙ → Painel de gravações.")
+            self.pg.mudar_aba("mensagens")
 
     def alternar_gravacoes(self):
-        if self.pg:
-            self.esconder_gravacoes()
-        else:
+        if self.cfg.get("aba_direita") == "mensagens":
             self.mostrar_gravacoes()
+        else:
+            self.esconder_gravacoes()
 
     def mudar_velocidade(self, chave):
         self.cfg["velocidade_replay"] = chave
@@ -5598,7 +6422,10 @@ class Painel:
         w = self.root.winfo_containing(e.x_root, e.y_root)
         if not w:
             return
-        canvas = self.rolaveis.get(str(w.winfo_toplevel()))
+        canvas = None
+        while w is not None and canvas is None:  # sobe até a área que tem lista rolável
+            canvas = self.rolaveis.get(str(w))
+            w = w.master
         if not canvas or not canvas.winfo_exists() or canvas.lista.winfo_reqheight() <= canvas.winfo_height():
             return
         if e.num == 4:
@@ -5637,7 +6464,7 @@ class Painel:
 
         canvas.bind("<Configure>", largura)
         lista.bind("<Configure>", ajustar)
-        self.rolaveis[str(pai.winfo_toplevel())] = canvas
+        self.rolaveis[str(pai)] = canvas
         return lista
 
     # --- painel de e-mails
@@ -5676,7 +6503,7 @@ class Painel:
 
     def erro_emails(self, msg, auth):
         self.email_ok = False
-        self.email_estado = "token inválido" if auth else msg
+        self.email_estado = "chave inválida" if auth else msg
         if self.pg:
             self.pg.emails_atualizados(False)
 
@@ -5816,10 +6643,11 @@ class Painel:
         if not self.apps:
             apps.add_command(label="(ligue o emulador para ver os apps)", state="disabled")
         m.add_cascade(label="Abrir ao ligar o emulador", menu=apps)
+        if self.adb.waydroid and self.adb._pasta_akmgen():
+            m.add_cascade(label="Ao ligar o Waydroid (Akmgen)", menu=self.menu_akmgen(m))
+        elif not self.adb.waydroid:
+            m.add_cascade(label="Ao ligar o emulador (Android Studio)", menu=self.menu_emulador(m))
         m.add_separator()
-        self.var_pg = tk.BooleanVar(value=bool(self.pg))
-        m.add_checkbutton(label="Painel de gravações (outro lado)", variable=self.var_pg,
-                          command=self.alternar_gravacoes)
         esperas = self.novo_menu()
         self.var_espera = tk.IntVar(value=self.cfg["espera_passos_ms"])
         for ms, rotulo in ESPERAS:
@@ -5849,6 +6677,179 @@ class Painel:
             m.add_radiobutton(label="   do lado esquerdo", value="esquerda", variable=self.var_lado,
                               command=self.mudar_lado)
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    AKMGEN_OPCOES = (
+        ("akmgen_aparelho", "📱 Aparelho novo: fingerprint, Android ID, DNS, limpa o TikTok (pede senha)"),
+        ("akmgen_proxy", "🌐 Proxy rotativo do Akmgen (desligado: internet direta ou o proxy do painel)"),
+        ("akmgen_bateria", "🔋 Bateria simulada"),
+        ("akmgen_leve", "⚡ Sem animações e menos apps em segundo plano"),
+    )
+
+    def menu_akmgen(self, pai):
+        """Liga/desliga cada script do Akmgen que roda quando o painel liga o Waydroid."""
+        m = tk.Menu(pai, tearoff=0)
+        self.vars_akmgen = {"akmgen_ao_ligar": tk.BooleanVar(m, self.cfg.get("akmgen_ao_ligar", True))}
+        m.add_checkbutton(label="Rodar os scripts do Akmgen ao ligar", variable=self.vars_akmgen["akmgen_ao_ligar"],
+                          command=lambda: self.mudar_akmgen("akmgen_ao_ligar"))
+        m.add_separator()
+        ligado = self.cfg.get("akmgen_ao_ligar", True)
+        for chave, rotulo in self.AKMGEN_OPCOES:
+            self.vars_akmgen[chave] = tk.BooleanVar(m, self.cfg.get(chave, True))
+            m.add_checkbutton(label=rotulo, variable=self.vars_akmgen[chave], state="normal" if ligado else "disabled",
+                              command=lambda c=chave: self.mudar_akmgen(c))
+        m.add_separator()
+        m.add_command(label="MAC novo: sempre que o container reinicia (pelo sistema)", state="disabled")
+        return m
+
+    # opções do emulador do Android Studio: (chave do textos.json, rótulo, [(valor, nome)])
+    EMULADOR_OPCOES = (
+        ("ram_emulador_mb", "Memória (RAM)", [(0, "A do aparelho"), (2048, "2 GB"), (3072, "3 GB"), (4096, "4 GB"),
+                                              (6144, "6 GB")]),
+        ("nucleos_emulador", "Núcleos do processador", [(0, "Os do aparelho"), (2, "2"), (4, "4"), (6, "6")]),
+        ("gpu_emulador", "Vídeo (GPU)", [("", "O do aparelho"), ("swiftshader_indirect", "Software (mais estável)"),
+                                         ("host", "Placa de vídeo do PC (mais rápido)"), ("auto", "Automático")]),
+    )
+
+    def menu_emulador(self, pai):
+        """Emulador do Android Studio: o que o painel faz ao ligar, cada coisa ligando/desligando sozinha."""
+        m = tk.Menu(pai, tearoff=0)
+        self.vars_emulador = {"emulador_leve": tk.BooleanVar(m, self.cfg.get("emulador_leve", True))}
+        m.add_checkbutton(label="⚡ Modo leve: sem animações, sem Bluetooth, apps pesados do Google desligados",
+                          variable=self.vars_emulador["emulador_leve"], command=self.mudar_emulador_leve)
+        m.add_separator()
+        for chave, rotulo, opcoes in self.EMULADOR_OPCOES:
+            sub = tk.Menu(m, tearoff=0)
+            self.vars_emulador[chave] = tk.StringVar(m, str(self.cfg.get(chave) or "padrao"))
+            for valor, nome in opcoes:  # "padrao" no lugar de ""/0: valor vazio o Tk troca pelo rótulo
+                sub.add_radiobutton(label=nome, value=str(valor or "padrao"), variable=self.vars_emulador[chave],
+                                    command=lambda c=chave, v=valor, n=nome, r=rotulo: self.mudar_emulador(c, v, f"{r}: {n}"))
+            m.add_cascade(label=rotulo, menu=sub)
+        dns = tk.Menu(m, tearoff=0)
+        self.vars_emulador["dns_emulador"] = tk.StringVar(m, self.cfg.get("dns_emulador") or "padrao")
+        for nome, valor in DNS_EMULADOR:
+            dns.add_radiobutton(label=nome, value=valor or "padrao", variable=self.vars_emulador["dns_emulador"],
+                                command=lambda v=valor, n=nome: self.mudar_emulador("dns_emulador", v, f"DNS: {n}"))
+        m.add_cascade(label="DNS", menu=dns)
+        if akmgen:  # pasta akmgen/: aparelho novo e bateria simulada
+            m.add_separator()
+            for chave, rotulo in self.EMU_AKMGEN:
+                self.vars_emulador[chave] = tk.BooleanVar(m, self.cfg.get(chave, chave != "emu_aparelho_novo"))
+                m.add_checkbutton(label=rotulo, variable=self.vars_emulador[chave],
+                                  command=lambda c=chave: self.mudar_emu_akmgen(c))
+            marcas = tk.Menu(m, tearoff=0)
+            self.vars_emulador["emu_marca"] = tk.StringVar(m, self.cfg.get("emu_marca") or "todas")
+            for valor in ["todas"] + list(akmgen.MARCAS):
+                nome = "Qualquer marca" if valor == "todas" else valor.capitalize()
+                marcas.add_radiobutton(label=nome, value=valor, variable=self.vars_emulador["emu_marca"],
+                                       command=lambda v=valor, n=nome: self.mudar_emulador(
+                                           "emu_marca", "" if v == "todas" else v, f"Marca do aparelho: {n}"))
+            m.add_cascade(label="      Marca do aparelho sorteado", menu=marcas)
+            m.add_command(label="📱 Trocar o aparelho agora (sem desligar o emulador)",
+                          command=self.trocar_aparelho_agora)
+            m.add_command(label="📱 Aparelho novo de verdade: zera o emulador e reinstala o TikTok…",
+                          command=self.aparelho_novo_de_verdade)
+            if not self.avds:
+                m.add_command(label=f"📲 Criar o celular do painel ({akmgen.NOME_AVD})…",
+                              command=self.criar_celular)
+        m.add_separator()
+        m.add_command(label="🔒 Proxy com senha ou 🧦 SOCKS5: escolha na aba Proxies (vale na hora, sem religar)",
+                      command=lambda: self.ir_para_aba("proxies"))
+        m.add_command(label="♻ Reinstalar o emulador do zero (wipe data + cold boot)…", command=self.reinstalar_emulador)
+        return m
+
+    def mudar_emulador_leve(self):
+        self.cfg["emulador_leve"] = bool(self.vars_emulador["emulador_leve"].get())
+        self.salvar()
+        self.status(f"Modo leve {'ligado' if self.cfg['emulador_leve'] else 'desligado'}. "
+                    "Vale na próxima vez que ligar o emulador.", "ok")
+
+    def mudar_emulador(self, chave, valor, texto):
+        self.cfg[chave] = valor
+        self.salvar()
+        self.status(f"{texto}. Vale na próxima vez que ligar o emulador.", "ok")
+
+    # Akmgen no emulador do Android Studio: (chave do textos.json, o que aparece no ⚙)
+    EMU_AKMGEN = (
+        ("emu_aparelho_novo", "📱 Aparelho novo a cada vez que liga: modelo, Android ID e número de telefone"),
+        ("emu_bateria", "🔋 Bateria simulada (sem isso o celular fica sempre em 100%, na tomada)"),
+        ("emu_acelerometro", "🎢 Acelerômetro com tremida de mão (±0,5 g; sem isso fica parado)"),
+    )
+
+    def mudar_emu_akmgen(self, chave):
+        self.cfg[chave] = bool(self.vars_emulador[chave].get())
+        self.salvar()
+        nome = dict(self.EMU_AKMGEN)[chave].split(":")[0].split(" (")[0]
+        if chave == "emu_bateria":  # a bateria liga e desliga na hora
+            self.adb.agendar(self.adb.cuidar_bateria)
+            self.status(f"{nome}: {'ligada' if self.cfg[chave] else 'desligada (voltou a bateria real)'}.", "ok")
+        elif chave == "emu_acelerometro":  # a tremida também
+            self.adb.agendar(self.adb.cuidar_acelerometro)
+            self.status(f"{nome}: {'ligado' if self.cfg[chave] else 'desligado (fica só a gravidade)'}.", "ok")
+        else:
+            self.status(f"{nome}: {'ligado' if self.cfg[chave] else 'desligado'}. "
+                        "Vale na próxima vez que ligar o emulador.", "ok")
+
+    def trocar_aparelho_agora(self):
+        """📱 Dá uma identidade nova ao celular que já está ligado."""
+        self.status("Trocando o aparelho do celular…")
+        self.adb.agendar(self.adb.aparelho_novo)
+
+    def criar_celular(self):
+        """📲 Cria o celular virtual do painel (demora: baixa o Android do Google)."""
+        self.status(f"Criando o celular virtual \"{akmgen.NOME_AVD}\"… "
+                    "demora bastante na primeira vez (baixa do Google). Deixe o painel aberto.")
+        threading.Thread(target=self._criar_celular, daemon=True).start()
+
+    def aparelho_novo_de_verdade(self):
+        """📱 Zera o emulador (Android ID novo em cada app) e reinstala o TikTok e o TikTok Studio."""
+        if self.ligando_emulador:
+            self.status("O emulador já está ligando. Espere terminar.", "erro")
+            return
+        if self.resetando:
+            self.status("Espere terminar a limpeza/instalação que está rodando.", "erro")
+            return
+        if self.pg and self.pg.gravacao:
+            self.status("Termine ou cancele a gravação antes.", "erro")
+            return
+        faltando = [nome_app(p) for p in APPS_RESET if not achar_instalador(p)]
+        if faltando:  # antes de apagar: sem eles, o celular ficaria sem TikTok
+            self.status("Falta o instalador de " + " e ".join(faltando) + " na pasta apps. "
+                        "Ponha lá antes (♻ → Abrir a pasta dos instaladores).", "erro")
+            return
+        if not messagebox.askyesno(
+                "Aparelho novo de verdade",
+                "Trocar por um celular novo de verdade?\n\n"
+                "• Apaga o celular virtual inteiro: contas logadas, fotos e apps\n"
+                "  (as contas guardadas aqui no painel continuam)\n"
+                "• Liga do zero: o TikTok passa a ver outro aparelho (outro Android ID)\n"
+                "• Instala de novo o TikTok e o TikTok Studio sozinho\n\n"
+                "Leva uns 5 a 10 minutos. Não mexa no emulador. Não dá para desfazer.",
+                icon="warning", parent=self.root):
+            return
+        if self.auto_id:
+            self.parar_curtir_auto()
+        self.ligando_emulador = True
+        self.resetando = True
+        self.atualizar_botao_ligar()
+        self.status("📱 Aparelho novo de verdade: zerando o emulador…")
+        avd = self.cfg.get("avd") or (self.avds[0] if self.avds else "")
+        self.adb.agendar(self.adb.aparelho_novo_de_verdade, avd or None)
+
+    def _criar_celular(self):
+        try:
+            self.adb.criar_celular()
+        except AdbErro as e:
+            self.ui.put(("status", str(e), True))
+        except Exception as e:
+            registrar("ERRO ao criar o celular virtual", sys.exc_info())
+            self.ui.put(("status", f"Erro inesperado: {e} (detalhes em erros.log)", True))
+
+    def mudar_akmgen(self, chave):
+        self.cfg[chave] = bool(self.vars_akmgen[chave].get())
+        self.salvar()
+        nome = dict(self.AKMGEN_OPCOES).get(chave, "Scripts do Akmgen").split(":")[0].split(" (")[0]
+        self.status(f"{nome}: {'ligado' if self.cfg[chave] else 'desligado'}. Vale na próxima vez que ligar o Waydroid.",
+                    "ok")
 
     # --- edição dos textos
 
@@ -6095,75 +7096,145 @@ class Painel:
 
     # --- montagem da interface
 
-    def construir(self):
-        for w in self.root.winfo_children():
-            if not isinstance(w, (tk.Toplevel, tk.Menu)):
-                w.destroy()
-        self.cartoes = []
+    def montar_janela(self):
+        """Janela única: topo (selos, ⚙ e abas), a área da aba aberta e um rodapé de recados embaixo."""
+        if getattr(self, "area_msg", None) and self.area_msg.winfo_exists():
+            return
+        self.topo = tk.Frame(self.root)
+        self.topo.pack(side="top", fill="x")
+        self.rodape = tk.Frame(self.root)
+        self.rodape.pack(side="bottom", fill="x")
+        self.area_msg = tk.Frame(self.root)  # a aba Mensagens
+
+    def construir_rodape(self):
         t = self.t
-        self.root.configure(bg=t["bg"])
-
-        # Cabeçalho
-        cab = tk.Frame(self.root, bg=t["bg"])
-        cab.pack(fill="x", padx=14, pady=(12, 0))
-        tk.Label(cab, text="Mensagens", font=self.fonte(3, "bold"), bg=t["bg"],
-                 fg=t["text"]).pack(side="left")
-        engrenagem = self.botao(cab, "⚙", lambda: self.menu_opcoes(engrenagem), "icone",
-                                fonte=self.fonte(2), padx=8, pady=0)
-        engrenagem.pack(side="right")
-        self.pilula = None
-        if WINDOWS or X11:
-            self.pilula = self.botao(cab, "", self.alternar_acoplar, "neutro", fonte=self.fonte(-5),
-                                     padx=8, pady=2)
-            self.pilula.pack(side="right", padx=(0, 6))
-        # Botão do curtir automático: clique liga/desliga, botão direito muda o tempo
-        self.btn_curtir = self.botao(cab, "", lambda: self.acionar_acao("curtir"), "neutro",
-                                     fonte=self.fonte(-5), padx=8, pady=2)
-        self.btn_curtir.pack(side="right", padx=(0, 6))
-        self.btn_curtir.label.bind("<Button-3>", lambda e: self.editar_tempo_curtir())
-        modo = "colando" if self.cfg["modo"] == "colar" else "digitando (ADBKeyBoard)"
-        if self.passos_ativos():
-            modo = modo.replace(" (ADBKeyBoard)", "") + " · " + self.cfg["gravacao_ativa"][1]
-        tk.Label(self.root, text=f"Clique ou aperte a tecla · {modo}",
-                 font=self.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", padx=14,
-                                                                                 pady=(2, 10))
-        # Botão grande para ligar o emulador (só aparece sem emulador aberto; ver atualizar_botao_ligar)
-        self.btn_ligar = self.botao(self.root, "", self.ligar_emulador, "primario",
-                                    fonte=self.fonte(0, "bold"), pady=10)
-        self.btn_ligar.visivel = False
-
-        # Rodapé: status + ações (empacotados antes da lista para nunca sumirem)
-        barra = tk.Frame(self.root, bg=t["bg"])
-        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        for c in self.rodape.winfo_children():
+            c.destroy()
+        self.rodape.configure(bg=t["bg"])
+        tk.Frame(self.rodape, bg=t["border"], height=1).pack(fill="x")
+        barra = tk.Frame(self.rodape, bg=t["bg"])
+        barra.pack(fill="x", padx=14, pady=(6, 10))
         self.lbl_ponto = tk.Label(barra, text="●", font=self.fonte(-6), bg=t["bg"])
         self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
         self.lbl_status = tk.Label(barra, font=self.fonte(-5), bg=t["bg"], anchor="w", justify="left",
                                    wraplength=320)
         self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        barra.bind("<Configure>", lambda e: self.lbl_status.configure(wraplength=max(100, e.width - 30)))
 
-        acoes = tk.Frame(self.root, bg=t["bg"])
+    def construir_topo(self):
+        """Selos (emulador, curtir), ⋯ e ⚙ numa linha; embaixo as abas, em duas linhas de três."""
+        topo = getattr(self, "topo", None)
+        if not topo or not topo.winfo_exists():
+            return
+        t = self.t
+        for c in topo.winfo_children():
+            c.destroy()
+        topo.configure(bg=t["bg"])
+        aba = self.cfg.get("aba_direita") or "mensagens"
+        cab = tk.Frame(topo, bg=t["bg"])
+        cab.pack(fill="x", padx=14, pady=(10, 0))
+        engrenagem = self.botao(cab, "⚙", lambda: self.menu_opcoes(engrenagem), "icone",
+                                fonte=self.fonte(2), padx=6, pady=0)
+        engrenagem.pack(side="right")
+        if aba != "mensagens":  # menu da aba aberta (importar, pasta, desconectar…)
+            mais = self.botao(cab, "⋯", lambda: self.pg and self.pg.menu_da_aba(mais), "icone",
+                              fonte=self.fonte(2), padx=6, pady=0)
+            mais.pack(side="right")
+        self.pilula = None
+        if WINDOWS or X11:
+            self.pilula = self.botao(cab, "", self.alternar_acoplar, "neutro", fonte=self.fonte(-5),
+                                     padx=8, pady=2)
+            self.pilula.pack(side="left", padx=(0, 6), pady=4)
+            if getattr(self, "estado_pilula", None):
+                self.atualizar_pilula(self.estado_pilula)
+        # Botão do curtir automático: clique liga/desliga, botão direito muda o tempo
+        self.btn_curtir = self.botao(cab, "", lambda: self.acionar_acao("curtir"), "neutro",
+                                     fonte=self.fonte(-5), padx=8, pady=2)
+        self.btn_curtir.pack(side="left", pady=4)
+        self.btn_curtir.label.bind("<Button-3>", lambda e: self.editar_tempo_curtir())
+        self.atualizar_botao_curtir()
+
+        abas = tk.Frame(topo, bg=t["border"], padx=1, pady=1)
+        abas.pack(fill="x", padx=14, pady=(8, 0))
+        abas.columnconfigure(tuple(range(6)), weight=1, uniform="aba")
+        no_cadastro = aba in dict(CADASTRO)
+        ultima = (len(ABAS) - 1) // 3 * 3  # a última linha começa aqui; as abas dela dividem a largura
+        for n, (chave, nome) in enumerate(ABAS):
+            on = chave == aba or (chave == "cadastro" and no_cadastro)
+            lbl = tk.Label(abas, text=nome, font=self.fonte(-3, "bold" if on else "normal"), padx=3, pady=6,
+                           bg=t["accent"] if on else t["surface"], fg=t["on_accent"] if on else t["text"],
+                           cursor="hand2")
+            larg = 6 // (len(ABAS) - ultima) if n >= ultima else 2
+            lbl.grid(row=n // 3, column=(n % 3) * larg, columnspan=larg, sticky="nsew",
+                     padx=(0 if n % 3 == 0 else 1, 0), pady=(0 if n < 3 else 1, 0))
+            lbl.bind("<Button-1>", lambda e, c=chave: self.ir_para_aba(c))
+            if not on:
+                lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg=t["hover"]))
+                lbl.bind("<Leave>", lambda e, l=lbl: l.configure(bg=t["surface"]))
+
+    def ir_para_aba(self, chave):
+        if chave == "cadastro":
+            chave = self.cfg.get("aba_cadastro") or "senhas"
+        if self.pg:
+            self.pg.mudar_aba(chave)
+
+    def mostrar_area(self, pg=None):
+        """Mostra a área da aba aberta: Mensagens (deste painel) ou a das outras abas."""
+        pg = pg or self.pg
+        msg = (self.cfg.get("aba_direita") or "mensagens") == "mensagens"
+        # winfo_manager (e não winfo_ismapped): vale também antes de a janela aparecer na tela
+        if msg:
+            if pg and pg.win.winfo_manager():
+                pg.win.pack_forget()
+            if not self.area_msg.winfo_manager():
+                self.area_msg.pack(fill="both", expand=True)
+        else:
+            if self.area_msg.winfo_manager():
+                self.area_msg.pack_forget()
+            if pg and not pg.win.winfo_manager():
+                pg.win.pack(fill="both", expand=True)
+
+    def construir(self):
+        self.montar_janela()
+        for w in self.area_msg.winfo_children():
+            if not isinstance(w, (tk.Toplevel, tk.Menu)):
+                w.destroy()
+        self.cartoes = []
+        t = self.t
+        self.root.configure(bg=t["bg"])
+        self.area_msg.configure(bg=t["bg"])
+        self.construir_rodape()
+        self.construir_topo()
+        raiz = self.area_msg  # tudo da aba Mensagens entra aqui
+        modo = "colando" if self.cfg["modo"] == "colar" else "digitando (ADBKeyBoard)"
+        if self.passos_ativos():
+            modo = modo.replace(" (ADBKeyBoard)", "") + " · " + self.cfg["gravacao_ativa"][1]
+        tk.Label(raiz, text=f"Clique ou aperte a tecla · {modo}",
+                 font=self.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", padx=14,
+                                                                                 pady=(2, 10))
+        if self.pg:  # gravando ou rodando uma gravação: a faixa com Concluir/Parar aparece aqui também
+            self.pg.faixa_rotina(raiz)
+        # Botão grande para ligar o emulador (só aparece sem emulador aberto; ver atualizar_botao_ligar)
+        self.btn_ligar = self.botao(raiz, "", self.ligar_emulador, "primario",
+                                    fonte=self.fonte(0, "bold"), pady=10)
+        self.btn_ligar.visivel = False
+
+        # Ações embaixo (empacotadas antes da lista para nunca sumirem; o recado fica no rodapé da janela)
+
+        acoes = tk.Frame(raiz, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
         acoes.columnconfigure((0, 1, 2), weight=1, uniform="a")
         self.botao(acoes, "Colar", self.botao_colar, pady=8).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.botao(acoes, "Enter ⏎", self.botao_enter, pady=8).grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self.botao(acoes, "+ Nova", lambda: self.editar(None), "primario",
                    fonte=self.fonte(-1, "bold"), pady=8).grid(row=0, column=2, sticky="ew")
-        reset = self.botao(self.root, "♻ Limpar / reinstalar TikTok ▾", lambda: self.menu_resetar(reset),
-                           fonte=self.fonte(-3), pady=5)
+        # Limpar/reinstalar o TikTok (o proxy fica só na aba Proxies)
+        self.btn_proxy = None
+        reset = self.botao(raiz, "♻ TikTok ▾", lambda: self.menu_resetar(reset), fonte=self.fonte(-3), pady=6)
         reset.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
-        # Proxy do emulador: clique troca para o próximo; ▾ abre as outras opções
-        linha_proxy = tk.Frame(self.root, bg=t["bg"])
-        linha_proxy.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
-        linha_proxy.columnconfigure(0, weight=1)
-        self.btn_proxy = self.botao(linha_proxy, "", self.trocar_proxy, fonte=self.fonte(-3), pady=5)
-        self.btn_proxy.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.btn_proxy.label.bind("<Button-3>", lambda e: self.menu_proxy(self.btn_proxy))
-        seta = self.botao(linha_proxy, "▾", lambda: self.menu_proxy(seta), fonte=self.fonte(-3), padx=10, pady=5)
-        seta.grid(row=0, column=1, sticky="ns")
-        self.atualizar_botao_proxy()
 
         # Cronômetro do curtir automático (aparece só ligado; ver mostrar_barra_auto)
-        self.barra_auto = tk.Frame(self.root, bg=t["border"])
+        self.barra_auto = tk.Frame(raiz, bg=t["border"])
         dentro = tk.Frame(self.barra_auto, bg=t["flash"])
         dentro.pack(fill="both", expand=True, padx=1, pady=1)
         self.lbl_auto = tk.Label(dentro, font=self.fonte(-3, "bold"), bg=t["flash"], fg=t["text"], anchor="w",
@@ -6174,7 +7245,7 @@ class Painel:
             side="right", padx=6, pady=4)
         self.botao(dentro, "Tempo", self.editar_tempo_curtir, fonte=self.fonte(-4), padx=8, pady=2).pack(
             side="right", pady=4)
-        self.sep_rodape = tk.Frame(self.root, bg=t["border"], height=1)
+        self.sep_rodape = tk.Frame(raiz, bg=t["border"], height=1)
         self.sep_rodape.pack(side="bottom", fill="x")
         self.mostrar_barra_auto()
 
@@ -6188,7 +7259,7 @@ class Painel:
                 self.lbl_dica.configure(wraplength=max(100, w - 20))
 
         self.lbl_dica = None
-        lista = self.lista_rolavel(self.root, largura)
+        lista = self.lista_rolavel(raiz, largura)
         self.area_lista = lista.master.master  # moldura da lista: o botão Ligar entra antes dela
         self.atualizar_botao_ligar()
 
@@ -6206,6 +7277,7 @@ class Painel:
             self.lbl_dica.pack(fill="x", pady=(2, 8))
 
         self.status(self.status_txt, self.status_tipo)
+        self.mostrar_area()
         if self.pg:
             self.pg.construir()
 
@@ -6216,6 +7288,8 @@ class Painel:
         self.desconectar_email()
         if self.pg:
             self.pg.fechar()
+        self.adb.parar_bateria(devolver_real=False)
+        self.adb.parar_acelerometro()  # o emulador continua ligado: fica só a gravidade, sem tremida
         self.adb.parar.set()
         self.cfg["geometria"] = self.root.geometry()
         self.salvar()
@@ -6230,9 +7304,15 @@ class Painel:
 
 # ---------------------------------------------------------------- janela de gravações
 
-ABAS = (("gravacoes", "Gravações"), ("emails", "E-mails"), ("senhas", "Senhas"),
-        ("contas", "Contas"), ("bio", "Bio"), ("fotos", "Fotos"), ("empresa", "Empresa"))
+ABAS = (("mensagens", "Mensagens"), ("gravacoes", "Gravações"), ("emails", "E-mails"),
+        ("contas", "Contas"), ("cadastro", "Cadastro"), ("empresa", "Empresa"), ("status", "📱 Status"),
+        ("proxies", "🌐 Proxies"))
+# A aba Cadastro junta três: o que fica salvo em aba_direita continua sendo uma delas
+CADASTRO = (("senhas", "🔐 Senhas"), ("bio", "✍ Bio"), ("fotos", "📷 Fotos"))
 DICAS_ABA = {
+    "mensagens": "Toque na caixa de texto do emulador e clique numa mensagem.",
+    "status": "Dados do emulador agora: clique num valor para copiar.",
+    "proxies": "Clique num proxy para usar. Próximo e Aleatório testam antes de trocar.",
     "gravacoes": "Clique numa gravação para usá-la antes das mensagens. ▶ faz o replay.",
     "emails": "Colar e-mail, Colar código ou clique num e-mail para colar no emulador.",
     "senhas": "Gerar nova cria uma senha. Clique numa senha para colar no emulador.",
@@ -6241,6 +7321,29 @@ DICAS_ABA = {
     "fotos": "Clique numa foto para mandá-la à galeria do emulador.",
     "empresa": "Ponha a imagem do comprovante de CNPJ: o painel lê os dados e cada um ganha um botão Colar.",
 }
+
+
+class AreaAbas(tk.Frame):
+    """Lugar das abas (Gravações, E-mails, Contas…) dentro da janela única. Antes era uma janela à parte:
+    o que era só de janela (título, tamanho, por cima) agora vale para a janela principal ou não faz nada."""
+
+    def title(self, *a):
+        pass
+
+    def attributes(self, *a):
+        pass
+
+    def minsize(self, *a):
+        pass
+
+    def protocol(self, *a):
+        pass
+
+    def geometry(self, *a):
+        return None if a else self.winfo_toplevel().geometry()
+
+    def wm_frame(self):
+        return self.winfo_toplevel().wm_frame()
 
 
 class PainelGravacoes:
@@ -6252,7 +7355,7 @@ class PainelGravacoes:
 
     def __init__(self, painel):
         self.p = painel
-        self.win = tk.Toplevel(painel.root)
+        self.win = AreaAbas(painel.root, bg=painel.t["bg"])  # as abas, dentro da janela única
         self.win.title("Gravações e e-mails")
         self.win.attributes("-topmost", True)
         self.win.minsize(240, 320)
@@ -6272,12 +7375,12 @@ class PainelGravacoes:
         except tk.TclError:
             self.win.geometry("300x600")
         self.win.protocol("WM_DELETE_WINDOW", painel.esconder_gravacoes)
-        self.win.bind("<KeyPress>", painel.tecla_local)
         self.gravacao = None   # threading.Event (com os passos) enquanto grava
         self.repetindo = None  # [pasta, nome] em replay
         ativa = painel.cfg.get("gravacao_ativa")
         self.pasta_sel = ativa[0] if ativa else PASTA_PADRAO  # onde entram as gravações novas
-        self.status_txt = DICAS_ABA.get(painel.cfg.get("aba_direita"), DICAS_ABA["gravacoes"])
+        self.status_txt = ""          # o rodapé fica vazio até ter algo novo para dizer
+        self.dicas_abertas = set()    # abas com "ⓘ Dicas desta aba" aberto
         self.status_tipo = "info"
         self.descricoes = []
         self.contas_abertas = set()   # contas de e-mail com as mensagens à mostra
@@ -6317,12 +7420,19 @@ class PainelGravacoes:
         self.p.construir()
 
     def status(self, texto, tipo="info"):
+        """Recado no rodapé da janela (o mesmo das mensagens). Repetir o último recado não apaga um mais novo."""
+        novo = (texto, tipo) != (self.status_txt, self.status_tipo)
         self.status_txt, self.status_tipo = texto, tipo
-        if getattr(self, "lbl_status", None) and self.lbl_status.winfo_exists():
-            t = self.p.t
-            cor = {"ok": t["ok"], "erro": t["erro"]}.get(tipo, t["muted"])
-            self.lbl_status.configure(text=texto, fg=t["erro"] if tipo == "erro" else t["muted"])
-            self.lbl_ponto.configure(fg=cor)
+        if novo and texto:
+            self.p.status(texto, tipo)
+
+    @property
+    def lbl_status(self):
+        return self.p.lbl_status
+
+    @property
+    def lbl_ponto(self):
+        return self.p.lbl_ponto
 
     def fechar(self):
         self.parar_gravacao()
@@ -6408,6 +7518,12 @@ class PainelGravacoes:
         self.construir()
         self.status(f"Replay de {nome}: {descrever_passos(passos)} (sem enviar texto)…")
         self.p.adb.agendar(self.p.adb.repetir_passos, passos)
+
+    def abrir_editor(self, pasta=None, nome=None):
+        """Editor de blocos: monta a gravação ligando blocos (toques, botões do painel, outras gravações)."""
+        if self.gravacao:
+            return self.status("Conclua ou cancele a gravação antes de abrir o editor.", "erro")
+        eb.EditorBlocos(self, sys.modules[__name__], pasta, nome)
 
     def testar(self, pasta, nome):
         passos = self.ler(pasta, nome)
@@ -6558,6 +7674,7 @@ class PainelGravacoes:
             if os.path.exists(os.path.join(DIR_GRAV, nome)):
                 return "Já existe uma pasta com esse nome."
             os.rename(os.path.join(DIR_GRAV, pasta), os.path.join(DIR_GRAV, nome))
+            trocar_referencias((pasta, None), (nome, None))
             ativa = self.cfg.get("gravacao_ativa")
             if ativa and ativa[0] == pasta:
                 self.cfg["gravacao_ativa"] = [nome, ativa[1]]
@@ -6600,6 +7717,7 @@ class PainelGravacoes:
             if os.path.exists(arquivo_gravacao(pasta, novo)):
                 return "Já existe uma gravação com esse nome nesta pasta."
             os.replace(arquivo_gravacao(pasta, nome), arquivo_gravacao(pasta, novo))
+            trocar_referencias((pasta, nome), (pasta, novo))
             if self.cfg.get("gravacao_ativa") == [pasta, nome]:
                 self.cfg["gravacao_ativa"] = [pasta, novo]
             self.p.salvar()
@@ -6616,6 +7734,7 @@ class PainelGravacoes:
         except OSError as e:
             self.status(f"Não consegui mover: {e}", "erro")
             return
+        trocar_referencias((pasta, nome), (destino, nome))
         if self.cfg.get("gravacao_ativa") == [pasta, nome]:
             self.cfg["gravacao_ativa"] = [destino, nome]
         self.p.salvar()
@@ -6626,7 +7745,7 @@ class PainelGravacoes:
         novo = nome_livre(pasta, nome)
         try:
             g = ler_gravacao(arquivo_gravacao(pasta, nome))
-            escrever_passos(arquivo_gravacao(pasta, novo), g["passos"], None, g["acao"])
+            escrever_passos(arquivo_gravacao(pasta, novo), g["passos"], None, g["acao"], g["editor"])
         except (OSError, ValueError) as e:
             self.status(f"Não consegui duplicar: {e}", "erro")
             return
@@ -6718,6 +7837,10 @@ class PainelGravacoes:
             n = len(lista)
             linhas = [f"{pa} / {no}" for pa, no in lista[:8]] + ([f"… e mais {n - 8}"] if n > 8 else [])
             pergunta = (f"Apagar {n} gravaç{'ões' if n != 1 else 'ão'}?\n\n" + "\n".join(linhas) if n else "")
+            usadas = quem_usa(lista)
+            if usadas:
+                pergunta += ("\n\nAtenção: " + "; ".join(f"{de} é passo de {', '.join(em)}" for de, em in usadas[:4])
+                             + ". Essas vão parar de rodar até tirar o bloco.")
             if fotos.get():
                 pergunta += ("\n\n" if n else "") + "Apagar as fotos que o painel mandou para o celular " \
                             "(pasta Perfil da galeria)?"
@@ -6818,12 +7941,25 @@ class PainelGravacoes:
 
     # --- aba de e-mails
 
+    def menu_da_aba(self, widget):
+        """O ⋯ do topo: o menu da aba que está aberta."""
+        menus = {"proxies": self.menu_proxies_aba, "status": self.menu_status, "gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
+                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos,
+                 "empresa": self.menu_empresa}
+        menus.get(self.cfg.get("aba_direita"), self.menu_geral)(widget)
+
     def mudar_aba(self, aba):
-        if aba != self.cfg.get("aba_direita"):  # dica da aba nova no rodapé
-            self.status_txt, self.status_tipo = DICAS_ABA[aba], "info"
+        if aba != self.cfg.get("aba_direita"):  # aba nova: o recado da outra aba não vale mais
+            self.status_txt, self.status_tipo = "", "info"
         self.cfg["aba_direita"] = aba
+        if aba in dict(CADASTRO):  # o Cadastro volta para a última das três que estava aberta
+            self.cfg["aba_cadastro"] = aba
         self.p.salvar()
-        self.construir()
+        if aba == "mensagens":  # aba do painel principal: só troca o que aparece
+            self.p.construir_topo()
+            self.p.mostrar_area(self)
+        else:
+            self.construir()
 
     def emails_atualizados(self, mudou):
         """Chegou /status (ou erro) da API: redesenha a aba se ela estiver à mostra."""
@@ -6966,12 +8102,7 @@ class PainelGravacoes:
                        bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=260)
         sub.pack(fill="x", padx=14, pady=(2, 8))
 
-        barra = tk.Frame(w, bg=t["bg"])
-        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
-        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
-        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
-        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
-        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.rodape_status()
 
         acoes = tk.Frame(w, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
@@ -7010,9 +8141,7 @@ class PainelGravacoes:
 
         lista = p.lista_rolavel(w, largura)
         if not historico:
-            tk.Label(lista, text="Nenhuma senha ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
-                pady=(40, 4))
-            tk.Label(lista, text="Clique em Gerar nova.", font=p.fonte(-3), bg=t["bg"], fg=t["muted"]).pack()
+            self.estado_vazio(lista, "Nenhuma senha ainda", "Clique em Gerar nova.")
         elif len(historico) > 1:
             tk.Label(lista, text="Geradas antes (clique para colar)", font=p.fonte(-3, "bold"), bg=t["bg"],
                      fg=t["text"], anchor="w").pack(fill="x", pady=(12, 4))
@@ -7031,21 +8160,15 @@ class PainelGravacoes:
                     wdg.bind("<Button-3>", lambda e, s=senha: self.copiar_senha(s))
                     wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
                     wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
-        tk.Label(lista, text="As senhas geradas ficam guardadas neste PC (no textos.json) para você saber qual usou. "
-                 "Botão direito numa senha: copiar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
-                 justify="left", wraplength=240).pack(fill="x", pady=(10, 8))
+        self.nota_rodape(lista, "As senhas geradas ficam guardadas neste PC (no textos.json) para você saber "
+                                "qual usou. Botão direito numa senha: copiar.")
         self.status(self.status_txt, self.status_tipo)
 
     # --- partes comuns das abas novas
 
     def rodape_status(self):
-        p, t = self.p, self.p.t
-        barra = tk.Frame(self.win, bg=t["bg"])
-        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
-        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
-        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
-        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
-        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        """Folga embaixo dos botões da aba (o recado fica no rodapé da janela, um só para todas as abas)."""
+        tk.Frame(self.win, bg=self.p.t["bg"], height=6).pack(side="bottom", fill="x")
 
     def subtitulo(self, texto):
         t = self.p.t
@@ -7063,10 +8186,31 @@ class PainelGravacoes:
         return largura
 
     def nota_rodape(self, lista, texto):
+        """Explicação longa da aba: fica escondida atrás de "ⓘ Dicas desta aba" (deixa a aba limpa)."""
         t = self.p.t
-        lbl = tk.Label(lista, text=texto, font=self.p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
-                       justify="left", wraplength=240)
-        lbl.pack(fill="x", pady=(10, 8))
+        aba = self.cfg.get("aba_direita", "gravacoes")
+        aberta = aba in self.dicas_abertas
+        link = tk.Label(lista, text="ⓘ  Esconder dicas" if aberta else "ⓘ  Dicas desta aba", cursor="hand2",
+                        font=self.p.fonte(-5, "bold"), bg=t["bg"], fg=t["accent"], anchor="w")
+        link.pack(fill="x", pady=(14, 4))
+
+        def alternar(e=None):
+            self.dicas_abertas.symmetric_difference_update({aba})
+            self.construir()
+        link.bind("<Button-1>", alternar)
+        if aberta:
+            lbl = tk.Label(lista, text=texto, font=self.p.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w",
+                           justify="left", wraplength=240)
+            lbl.pack(fill="x", pady=(0, 8))
+            self.descricoes.append(lbl)
+
+    def estado_vazio(self, lista, titulo, texto):
+        """"Nenhuma … ainda": título e o que fazer, quebrando linha na largura da aba."""
+        t = self.p.t
+        tk.Label(lista, text=titulo, font=self.p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(pady=(36, 4))
+        lbl = tk.Label(lista, text=texto, font=self.p.fonte(-3), bg=t["bg"], fg=t["muted"], justify="center",
+                       wraplength=240)
+        lbl.pack(fill="x", padx=8)
         self.descricoes.append(lbl)
 
     def popup(self, m, widget):
@@ -7464,7 +8608,7 @@ class PainelGravacoes:
         for pasta, nomes in listar_gravacoes():
             for nome in nomes:
                 try:
-                    passos = ler_gravacao(arquivo_gravacao(pasta, nome))["passos"]
+                    passos = ler_passos(arquivo_gravacao(pasta, nome))
                 except (OSError, ValueError):
                     continue
                 if any(x.get("acao") in ACOES_DA_CONTA for x in passos):
@@ -7500,7 +8644,7 @@ class PainelGravacoes:
         for x in passos:
             if x.get("texto") is True:
                 continue
-            if "acao" in x:
+            if "acao" in x and x["acao"] != "esperar":  # a pausa vai junto dos toques, no adb
                 partes.append(("acao", x))
             elif partes and partes[-1][0] == "toques":
                 partes[-1][1].append(x)
@@ -7742,7 +8886,7 @@ class PainelGravacoes:
             return 4
         if acao == "foto":
             if not os.path.isfile(os.path.join(DIR_FOTOS, passo.get("nome", ""))):
-                self.status(f"A foto {passo.get('nome', '')} não está mais na aba Fotos.", "erro")
+                self.status(f"A foto {passo.get('nome', '')} não está mais em Cadastro → Fotos.", "erro")
                 return None
             self.enviar_foto(passo["nome"], lbl)
             return 6
@@ -7864,12 +9008,12 @@ class PainelGravacoes:
         if not manter_status:
             self.status("Parado. O que já estava rodando no emulador termina sozinho.")
 
-    def faixa_rotina(self):
-        """Faixa no topo das abas Contas e Empresa enquanto grava ou roda uma gravação com botões."""
+    def faixa_rotina(self, pai=None):
+        """Faixa no topo das abas (e da aba Mensagens, em `pai`) enquanto grava ou roda uma gravação com botões."""
         self.lbl_rotina = None
         if not self.gravacao and not self.rotina_exec and not self.fila:
             return
-        p, t, w = self.p, self.p.t, self.win
+        p, t, w = self.p, self.p.t, pai or self.win
         faixa = tk.Frame(w, bg=t["surface"], highlightthickness=1, highlightbackground=t["erro"], padx=8, pady=6)
         faixa.pack(fill="x", padx=14, pady=(0, 8))
         self.lbl_rotina = tk.Label(faixa, font=p.fonte(-4, "bold"), bg=t["surface"], fg=t["erro"], anchor="w",
@@ -7889,15 +9033,22 @@ class PainelGravacoes:
                     fonte=p.fonte(-4, "bold"), pady=3).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.atualizar_faixa_rotina()
 
+    def redesenhar_aba(self):
+        """Redesenha a aba aberta: Mensagens é do painel principal, as outras são daqui."""
+        if self.cfg.get("aba_direita") == "mensagens":
+            self.p.construir()
+        else:
+            self.construir()
+
     def atualizar_faixa_rotina(self):
         lbl = getattr(self, "lbl_rotina", None)
         precisa = bool(self.gravacao) or bool(self.rotina_exec) or bool(self.fila)
         if not lbl or not lbl.winfo_exists():
             if (precisa or lbl) and self.cfg.get("aba_direita", "gravacoes") != "gravacoes":
-                self.construir()
+                self.redesenhar_aba()
             return
         if not precisa:
-            return self.construir()
+            return self.redesenhar_aba()
         if self.rotina_exec:
             ex = self.rotina_exec
             tipo, passo = ex["partes"][max(ex["i"] - 1, 0)]
@@ -8065,10 +9216,7 @@ class PainelGravacoes:
                         pady=3, padx=4).grid(row=k // 2, column=k % 2, sticky="ew", padx=(0, 4), pady=(0, 4))
         lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
         if not contas:
-            tk.Label(lista, text="Nenhuma conta ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
-                pady=(40, 4))
-            tk.Label(lista, text="Depois de criar uma conta, clique em\n+ Guardar conta.", font=p.fonte(-3),
-                     bg=t["bg"], fg=t["muted"]).pack()
+            self.estado_vazio(lista, "Nenhuma conta ainda", "Depois de criar uma conta, clique em + Guardar conta.")
         for i, c in enumerate(contas):
             if not filtro or self.dominio_de(c.get("email", "")) == filtro:
                 self.cartao_login(lista, i, c)
@@ -8305,7 +9453,7 @@ class PainelGravacoes:
             self.colar_campo(achado[0], f"código {achado[0]}", "codigo")
         elif passo == "bio":
             if not a["bio"]:
-                self.status("Não há frases de bio (aba Bio).", "erro")
+                self.status("Não há frases de bio (Cadastro → Bio).", "erro")
                 return
             if self.cfg.get("perfil_automatico", True):
                 self.p.ultima_bio = a["bio"]
@@ -8318,7 +9466,7 @@ class PainelGravacoes:
                 self.status(f"Procurando o campo da bio e colando: {a['bio']}")
         elif passo == "foto":
             if not a["foto"]:
-                self.status("Não há fotos no banco. Adicione na aba Fotos ou pule este passo.", "erro")
+                self.status("Não há fotos no banco. Adicione em Cadastro → Fotos ou pule este passo.", "erro")
                 return
             if self.cfg.get("perfil_automatico", True):
                 caminho = os.path.join(DIR_FOTOS, a["foto"])
@@ -8487,7 +9635,7 @@ class PainelGravacoes:
                 principal = ("Colar código", lambda: self.assistente_fazer("codigo"))
                 secundario = ("Ver e-mails agora", self.atualizar_emails)
         elif chave == "bio":
-            lbl = tk.Label(corpo, text=a["bio"] or "(sem frases na aba Bio)", font=p.fonte(-1), bg=t["surface"],
+            lbl = tk.Label(corpo, text=a["bio"] or "(sem frases em Cadastro → Bio)", font=p.fonte(-1), bg=t["surface"],
                            fg=t["text"], anchor="w", justify="left", wraplength=200)
             lbl.pack(fill="x", pady=(2, 6))
             self.descricoes.append(lbl)
@@ -8512,7 +9660,7 @@ class PainelGravacoes:
                 tk.Label(corpo, text=a["foto"], font=p.fonte(-6), bg=t["surface"], fg=t["muted"], anchor="w").pack(
                     fill="x", pady=(0, 6))
             else:
-                tk.Label(corpo, text="Nenhuma foto no banco (aba Fotos).", font=p.fonte(-4), bg=t["surface"],
+                tk.Label(corpo, text="Nenhuma foto no banco (Cadastro → Fotos).", font=p.fonte(-4), bg=t["surface"],
                          fg=t["muted"], anchor="w").pack(fill="x", pady=(2, 6))
 
             def outra_foto():
@@ -8628,6 +9776,377 @@ class PainelGravacoes:
         self.menu_teclas(m)
         m.add_separator()
         m.add_command(label="Esconder este painel", command=self.p.esconder_gravacoes)
+        self.popup(m, widget)
+
+    # --- aba Proxies
+
+    def construir_proxies(self):
+        p, t, w = self.p, self.p.t, self.win
+        testes = getattr(self, "testes_proxy", {})
+        lista = list(self.cfg.get("proxies") or [])
+        atual = self.cfg.get("proxy_atual") or ""
+        ocupado = p.trocando_proxy or getattr(self, "testando_proxies", False)
+        sub = self.subtitulo(f"Proxies HTTP do emulador · {len(lista)} na lista"
+                             + (" · trabalhando…" if ocupado else ""))
+        acoes = tk.Frame(w, bg=t["bg"])
+        self.rodape_status()
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1), weight=1, uniform="px")
+        p.botao(acoes, "⇆ Próximo", p.trocar_proxy, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(acoes, "🎲 Aleatório", lambda: p.trocar_proxy(aleatorio=True), fonte=p.fonte(-1), pady=8).grid(
+            row=0, column=1, sticky="ew")
+        p.botao(acoes, "+ Adicionar meus", self.adicionar_proxies, fonte=p.fonte(-3), pady=5).grid(
+            row=1, column=0, sticky="ew", padx=(0, 6), pady=(6, 0))
+        p.botao(acoes, "Testando…" if getattr(self, "testando_proxies", False) else "⟳ Testar todos",
+                self.testar_todos_proxies, fonte=p.fonte(-3), pady=5).grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+
+        # proxy em uso
+        borda = tk.Frame(w, bg=t["accent"] if atual else t["border"])
+        borda.pack(fill="x", padx=14, pady=(0, 8))
+        card = tk.Frame(borda, bg=t["surface"], padx=10, pady=7)
+        card.pack(fill="both", padx=1, pady=1)
+        topo = tk.Frame(card, bg=t["surface"])
+        topo.pack(fill="x")
+        tk.Label(topo, text="EM USO NO EMULADOR", font=p.fonte(-6, "bold"), bg=t["surface"], fg=t["muted"],
+                 anchor="w").pack(side="left")
+        if atual:
+            tirar = tk.Label(topo, text="✕ tirar", font=p.fonte(-5), bg=t["surface"], fg=t["erro"], cursor="hand2")
+            tirar.pack(side="right")
+            tirar.bind("<Button-1>", lambda e: p.remover_proxy_botao())
+        r = testes.get(atual) if atual else None
+        tk.Label(card, text=mostra_proxy(atual) or "Nenhum: saindo com o IP do PC", font=p.fonte(0, "bold") if atual else p.fonte(-2),
+                 bg=t["surface"], fg=t["text"] if atual else t["muted"], anchor="w").pack(fill="x", pady=(2, 0))
+        if r:
+            tk.Label(card, text=self.resumo_teste(r), font=p.fonte(-4), bg=t["surface"],
+                     fg=t["ok"] if r["ok"] else t["erro"], anchor="w").pack(fill="x")
+        if p.trocando_proxy:
+            tk.Label(card, text="Trocando… (testa antes de pôr)", font=p.fonte(-4), bg=t["surface"],
+                     fg=t["accent"], anchor="w").pack(fill="x")
+
+        cab = tk.Frame(w, bg=t["bg"])
+        cab.pack(fill="x", padx=14, pady=(2, 4))
+        tk.Label(cab, text="Meus proxies", font=p.fonte(-3, "bold"), bg=t["bg"], fg=t["text"]).pack(side="left")
+        caixa = p.lista_rolavel(w, self.ajuste_largura(sub))
+        if not lista:
+            self.estado_vazio(caixa, "Nenhum proxy na lista",
+                              "Clique em + Adicionar meus e cole os seus proxies.")
+        for px in lista:
+            self.linha_proxy(caixa, px, px == atual, testes.get(px))
+        self.nota_rodape(caixa, "Clique num proxy para pôr no emulador (ele é testado antes). Botão direito: "
+                                "testar, copiar ou tirar da lista. Proxy HTTP: ip:porta ou ip:porta:usuário:senha; "
+                                "SOCKS5: socks5://ip:porta[:usuário:senha]. "
+                                "Os com senha (🔒) e os SOCKS5 (🧦) passam por uma ponte do painel, porque o Android "
+                                "não aceita senha nem SOCKS: com o painel fechado o emulador fica sem internet até abrir de novo. "
+                                "Depois de trocar, reinicie o app para ele usar o IP novo. O painel confere o "
+                                "proxy a cada minuto e tira se ele cair.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def resumo_teste(self, r):
+        if not r["ok"]:
+            return "✗ não respondeu no último teste"
+        partes = [f"✓ {r['ms']} ms", f"IP {r['ip']}"]
+        if r.get("lugar"):
+            partes.append(r["lugar"])
+        return " · ".join(partes)
+
+    def linha_proxy(self, pai, px, em_uso, r):
+        p, t = self.p, self.p.t
+        linha = tk.Frame(pai, bg=t["bg"], cursor="hand2")
+        linha.pack(fill="x", pady=1)
+        cor = t["muted"] if not r else (t["ok"] if r["ok"] else t["erro"])
+        bola = tk.Label(linha, text="●", font=p.fonte(-5), bg=t["bg"], fg=cor)
+        bola.pack(side="left", padx=(0, 6))
+        a = tk.Label(linha, text=mostra_proxy(px), font=p.fonte(-2, "bold" if em_uso else "normal"), bg=t["bg"],
+                     fg=t["accent"] if em_uso else t["text"], anchor="w", cursor="hand2")
+        a.pack(side="left")
+        info = ("em uso" if em_uso else "") if not r else (
+            (f"{r.get('pais') or ''} {r['ms']} ms".strip() if r["ok"] else "caiu") + (" · em uso" if em_uso else ""))
+        b = tk.Label(linha, text=info, font=p.fonte(-5), bg=t["bg"], fg=t["muted"], cursor="hand2")
+        b.pack(side="right")
+        for wdg in (linha, a, b, bola):
+            wdg.bind("<Button-1>", lambda e: None if em_uso else p.usar_proxy(px))
+            wdg.bind("<Button-3>", lambda e: self.menu_linha_proxy(e, px))
+            wdg.bind("<Enter>", lambda e: a.configure(fg=t["accent"]))
+            wdg.bind("<Leave>", lambda e: a.configure(fg=t["accent"] if em_uso else t["text"]))
+
+    def menu_linha_proxy(self, e, px):
+        m = self.p.novo_menu()
+        m.add_command(label="Usar este", command=lambda: self.p.usar_proxy(px),
+                      state="disabled" if px == self.cfg.get("proxy_atual") else "normal")
+        m.add_command(label="Testar", command=lambda: self.testar_todos_proxies([px]))
+        m.add_command(label="Copiar", command=lambda: self.copiar_valor(px, "Proxy"))
+        m.add_separator()
+        m.add_command(label="Tirar da lista", command=lambda: self.tirar_da_lista([px]))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def tirar_da_lista(self, quais):
+        self.cfg["proxies"] = [x for x in self.cfg.get("proxies") or [] if x not in quais]
+        self.p.salvar()
+        self.construir()
+        self.status(f"{len(quais)} proxy(s) tirado(s) da lista.", "ok")
+
+    def testar_todos_proxies(self, quais=None):
+        if getattr(self, "testando_proxies", False):
+            return self.status("Já estou testando. Espere terminar.", "erro")
+        quais = list(quais or self.cfg.get("proxies") or [])
+        atual = self.cfg.get("proxy_atual")
+        if atual and atual not in quais and len(quais) != 1:
+            quais.insert(0, atual)
+        if not quais:
+            return self.status("Não há proxies para testar.", "erro")
+        self.testando_proxies = True
+        self.construir()
+        self.status(f"Testando {len(quais)} proxy(s)… (até uns 20 segundos)")
+        ui = self.p.ui
+
+        def rodar():
+            try:
+                res = testar_proxies(quais, lambda m: ui.put(("status", m, False)))
+            except Exception:
+                registrar("ERRO testando os proxies", sys.exc_info())
+                res = {}
+            ui.put(("proxies_testados", res))
+        threading.Thread(target=rodar, daemon=True).start()
+
+    def proxies_testados(self, res):
+        self.testando_proxies = False
+        if not hasattr(self, "testes_proxy"):
+            self.testes_proxy = {}
+        self.testes_proxy.update(res)
+        bons = sum(1 for r in res.values() if r["ok"])
+        if self.cfg.get("aba_direita") == "proxies":
+            self.construir()
+        self.status(f"Teste: {bons} de {len(res)} funcionam." + (" Botão direito → Tirar da lista nos que caíram."
+                                                                  if bons < len(res) else ""), "ok" if bons else "erro")
+
+    def adicionar_proxies(self):
+        """Colar os proxies próprios (pagos, de outro site): um por linha, ip:porta ou socks5://ip:porta."""
+        p, t = self.p, self.p.t
+        d = self.dialogo("Adicionar proxies")
+        tk.Label(d, text="Cole um proxy por linha: ip:porta, ip:porta:usuário:senha ou socks5://ip:porta[:usuário:senha].",
+                 font=p.fonte(-4), bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=320).pack(
+            fill="x", pady=(4, 8))
+        moldura = tk.Frame(d, bg=t["accent"])
+        moldura.pack(fill="both", expand=True)
+        txt = tk.Text(moldura, width=36, height=10, font=p.fonte(-2), bg=t["input"], fg=t["text"],
+                      insertbackground=t["text"], relief="flat", bd=0, highlightthickness=0, padx=6, pady=5)
+        txt.pack(fill="both", expand=True, padx=1, pady=1)
+        try:
+            copiado = self.win.clipboard_get()
+            if any(proxy_http(l) for l in copiado.splitlines()):
+                txt.insert("1.0", copiado)  # já tinha proxies copiados: vêm colados
+        except tk.TclError:
+            pass
+        erro = tk.Label(d, text="", font=p.fonte(-4), bg=t["bg"], fg=t["erro"], anchor="w")
+        erro.pack(fill="x", pady=(6, 6))
+
+        def salvar():
+            novos = list(dict.fromkeys(x for x in map(proxy_http, txt.get("1.0", "end").splitlines()) if x))
+            if not novos:
+                erro.configure(text="Nenhum proxy nas linhas (ip:porta, ip:porta:usuário:senha ou socks5://ip:porta).")
+                return
+            antes = self.cfg.get("proxies") or []
+            self.cfg["proxies"] = antes + [x for x in novos if x not in antes]
+            p.salvar()
+            d.destroy()
+            entraram = len(self.cfg["proxies"]) - len(antes)
+            self.construir()
+            self.status(f"{entraram} proxy(s) novo(s) na lista. Testando…", "ok")
+            self.testar_todos_proxies(novos)
+        linha = tk.Frame(d, bg=t["bg"])
+        linha.pack(fill="x")
+        p.botao(linha, "Cancelar", d.destroy, "neutro", pady=8).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        p.botao(linha, "Adicionar e testar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
+            side="left", fill="x", expand=True)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        txt.focus_set()
+
+    def mudar_dns(self, valor, nome):
+        self.cfg["dns_emulador"] = valor
+        self.p.salvar()
+        self.status(f"DNS do emulador: {nome}. Vale na próxima vez que ligar o emulador.", "ok")
+
+    def menu_proxies_aba(self, widget):
+        p = self.p
+        m = p.novo_menu()
+        m.add_command(label="⟳ Testar todos", command=self.testar_todos_proxies)
+        m.add_command(label="Ver o proxy do emulador", command=lambda: p.adb.agendar(p.adb.ver_proxy))
+        if not p.adb.waydroid:  # no Waydroid o DNS vem da rede dele
+            dns = tk.Menu(m, tearoff=0)
+            self.var_dns = tk.StringVar(m, self.cfg.get("dns_emulador") or "padrao")  # guardada: senão o Tk perde a marca
+            for nome, valor in DNS_EMULADOR:
+                dns.add_radiobutton(label=nome, value=valor or "padrao", variable=self.var_dns,
+                                    command=lambda v=valor, n=nome: self.mudar_dns(v, n))
+            m.add_cascade(label="DNS do emulador (ao ligar)", menu=dns)
+        caidos = [x for x, r in getattr(self, "testes_proxy", {}).items()
+                  if not r["ok"] and x in (self.cfg.get("proxies") or [])]
+        m.add_command(label=f"Tirar da lista os que caíram ({len(caidos)})", command=lambda: self.tirar_da_lista(caidos),
+                      state="normal" if caidos else "disabled")
+        self.popup(m, widget)
+
+    # --- aba Status do emulador (IMEI, Android ID, IP, DNS, lugar, fingerprint, proxy, tempo de sessão)
+
+    def ler_status(self):
+        if getattr(self, "lendo_aparelho", False):
+            return
+        self.lendo_aparelho = True
+        if self.cfg.get("aba_direita") == "status":
+            self.construir()
+        adb, proxy, ui = self.p.adb, self.cfg.get("proxy_atual") or "", self.p.ui
+
+        def ler():
+            try:
+                d = ler_aparelho(adb, proxy)
+            except Exception as e:
+                registrar("ERRO lendo o status do emulador", sys.exc_info())
+                d = {"lido_em": time.time(), "erro": f"Não consegui ler: {e}"}
+            ui.put(("aparelho", d))
+        threading.Thread(target=ler, daemon=True).start()
+
+    def aparelho_lido(self, d):
+        self.lendo_aparelho = False
+        self.aparelho = d
+        if self.cfg.get("aba_direita") == "status":
+            self.construir()
+        if d.get("erro"):
+            self.status(d["erro"], "erro")
+        else:
+            self.status(f"Status lido às {time.strftime('%H:%M:%S', time.localtime(d['lido_em']))}.", "ok")
+
+    def linhas_status(self):
+        """[(ícone, título, valor, aviso)] da aba Status (valor "" = não tem)."""
+        d = self.aparelho or {}
+        geo = d.get("geo") or {}
+        lugar = ", ".join(x for x in (geo.get("city"), geo.get("regionName"), geo.get("country")) if x)
+        if lugar and geo.get("lat") is not None:
+            lugar += f"\n{geo['lat']:.4f}, {geo['lon']:.4f}" + (f" · {geo['isp']}" if geo.get("isp") else "")
+        aviso_lugar = ""
+        if geo.get("timezone") and d.get("fuso") and geo["timezone"] != d["fuso"]:
+            aviso_lugar = f"O fuso do celular ({d['fuso']}) não bate com o lugar do IP ({geo['timezone']})."
+        proxy = d.get("proxy_celular") or ""
+        aviso_proxy = ""
+        if proxy and d.get("proxy_ok") is False:
+            aviso_proxy = "O proxy não respondeu: os apps ficam sem internet. Troque o proxy."
+        elif not proxy and self.cfg.get("proxy_atual"):
+            aviso_proxy = "O painel tinha um proxy, mas o celular está sem: está saindo com o IP do PC."
+        dns = d.get("dns") or ""
+        if d.get("dns_privado") not in (None, "", "null"):
+            dns += ("\n" if dns else "") + f"DNS privado: {d['dns_privado']}"
+        sessao = ""
+        if d.get("ligado_s") is not None:
+            sessao = f"Celular ligado há {duracao(d['ligado_s'] + time.time() - d['lido_em'])}"
+        sessao += ("\n" if sessao else "") + f"Painel aberto há {duracao(time.time() - self.p.aberto_em)}"
+        modelo = " · ".join(x for x in (d.get("modelo"), f"Android {d['android']}" if d.get("android") else "") if x)
+        aviso_fp = ""  # o fingerprint traz a versão do Android (…:11/…); se não bate com a do sistema, dá para notar
+        m = re.search(r":(\d+)(?:\.\d+)*/", d.get("fingerprint") or "")
+        if m and d.get("android") and m.group(1) != d["android"].split(".")[0]:
+            aviso_fp = (f"O fingerprint diz Android {m.group(1)}, mas o sistema é Android {d['android']}: "
+                        "um app que confira os dois percebe a diferença.")
+        return [
+            ("📱", "IMEI", d.get("imei") or "", "" if d.get("imei") else "Este emulador não tem chip de celular, "
+                                                                     "então não tem IMEI."),
+            ("🆔", "Android ID", d.get("android_id") or "", ""),
+            ("🌐", "IP", "\n".join(x for x in (f"Na internet: {d['ip_publico']}" if d.get("ip_publico") else "",
+                                              f"Na rede do PC: {d['ip_local']}" if d.get("ip_local") else "") if x),
+             "" if d.get("ip_publico") else "Não consegui ver o IP de saída."),
+            ("🧭", "DNS", dns, ""),
+            ("📍", "Geolocalização (pelo IP)", lugar, aviso_lugar),
+            ("🛰", "GPS do celular", d.get("gps") or "", "" if d.get("gps") else "Sem localização no celular "
+                                                                                "(o GPS do emulador fica desligado)."),
+            ("🔏", "Fingerprint", (d.get("fingerprint") or "") + (f"\n{modelo}" if modelo else ""), aviso_fp),
+            ("🛡", "Proxy", (mostra_proxy(proxy) + ("  · pela ponte do painel" if d.get("pela_ponte") else ""))
+             if proxy else "Nenhum (sai com o IP do PC)", aviso_proxy),
+            ("🕒", "Fuso e idioma", " · ".join(x for x in (d.get("fuso"), d.get("idioma")) if x), ""),
+            ("⏱", "Tempo de sessão", sessao, ""),
+        ]
+
+    def construir_status(self):
+        p, t, w = self.p, self.p.t, self.win
+        d = getattr(self, "aparelho", None)
+        if d is None and not getattr(self, "lendo_aparelho", False):
+            self.win.after(10, self.ler_status)  # primeira vez na aba: lê sozinho
+        if getattr(self, "lendo_aparelho", False):
+            sub = "Lendo o emulador… (uns 5 segundos)"
+        elif d and not d.get("erro"):
+            sub = f"Lido às {time.strftime('%H:%M:%S', time.localtime(d['lido_em']))} · clique num valor para copiar"
+        else:
+            sub = "Dados do emulador e de como ele aparece na internet."
+        sub = self.subtitulo(sub)
+        acoes = tk.Frame(w, bg=t["bg"])
+        self.rodape_status()
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1), weight=1, uniform="st")
+        p.botao(acoes, "⟳ Atualizar", self.ler_status, "primario", fonte=p.fonte(-1, "bold"), pady=8).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        p.botao(acoes, "Copiar tudo", self.copiar_status, fonte=p.fonte(-1), pady=8).grid(
+            row=0, column=1, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub))
+        if d and d.get("erro") and not d.get("android_id"):
+            self.estado_vazio(lista, "Sem emulador", "Ligue o emulador e clique em ⟳ Atualizar.")
+            return self.status(self.status_txt, self.status_tipo)
+        if not d:
+            self.estado_vazio(lista, "Lendo o emulador…", "Os dados aparecem aqui em alguns segundos.")
+            return self.status(self.status_txt, self.status_tipo)
+        self.lbl_sessao = None
+        for ic, titulo, valor, aviso in self.linhas_status():
+            borda = tk.Frame(lista, bg=t["border"])
+            borda.pack(fill="x", pady=(0, 4))
+            corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=4)
+            corpo.pack(fill="both", padx=1, pady=1)
+            cab = tk.Frame(corpo, bg=t["surface"])
+            cab.pack(fill="x")
+            tk.Label(cab, text=f"{ic}  {titulo}", font=p.fonte(-5, "bold"), bg=t["surface"], fg=t["muted"],
+                     anchor="w").pack(side="left")
+            val = tk.Label(corpo, text=valor or "—", font=p.fonte(-3), bg=t["surface"],
+                           fg=t["text"] if valor else t["muted"], anchor="w", justify="left", wraplength=280,
+                           cursor="hand2" if valor else "")
+            val.pack(fill="x", pady=(1, 0))
+            self.descricoes.append(val)
+            if titulo == "Tempo de sessão":
+                self.lbl_sessao = val
+            if valor:
+                for wdg in (corpo, cab, val):
+                    wdg.bind("<Button-1>", lambda e, v=valor, n=titulo: self.copiar_valor(v, n))
+                val.bind("<Enter>", lambda e, l=val: l.configure(fg=t["accent"]))
+                val.bind("<Leave>", lambda e, l=val: l.configure(fg=t["text"]))
+            if aviso:
+                a = tk.Label(corpo, text=("⚠ " if valor else "") + aviso, font=p.fonte(-5), bg=t["surface"],
+                             fg=t["erro"] if valor else t["muted"], anchor="w", justify="left", wraplength=280)
+                a.pack(fill="x", pady=(3, 0))
+                self.descricoes.append(a)
+        self.nota_rodape(lista, "IP e geolocalização: como os sites veem o emulador (pelo proxy, se tiver). "
+                                "O lugar vem do IP e é aproximado (ip-api.com). Fingerprint e Android ID são "
+                                "lidos do próprio emulador pelo adb. ⟳ Atualizar lê tudo de novo.")
+        self.status(self.status_txt, self.status_tipo)
+        self.relogio_sessao()
+
+    def relogio_sessao(self):
+        """Tempo de sessão andando sozinho enquanto a aba Status está aberta."""
+        lbl, d = getattr(self, "lbl_sessao", None), getattr(self, "aparelho", None)
+        if not lbl or not lbl.winfo_exists() or not d or self.cfg.get("aba_direita") != "status":
+            return
+        lbl.configure(text=next(v for _, n, v, _ in self.linhas_status() if n == "Tempo de sessão"))
+        self.win.after(1000, self.relogio_sessao)
+
+    def copiar_valor(self, valor, nome):
+        self.win.clipboard_clear()
+        self.win.clipboard_append(valor)
+        self.status(f"{nome} copiado.", "ok")
+
+    def copiar_status(self):
+        if not getattr(self, "aparelho", None):
+            return self.status("Clique em ⟳ Atualizar antes.", "erro")
+        texto = "\n".join(f"{n}: {v.replace(chr(10), ' · ')}" for _, n, v, _ in self.linhas_status() if v)
+        self.copiar_valor(texto, "Status")
+
+    def menu_status(self, widget):
+        m = self.p.novo_menu()
+        m.add_command(label="⟳ Atualizar agora", command=self.ler_status)
+        m.add_command(label="Copiar tudo", command=self.copiar_status)
         self.popup(m, widget)
 
     def construir_bio(self):
@@ -8819,11 +10338,8 @@ class PainelGravacoes:
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
         lista = p.lista_rolavel(w, self.ajuste_largura(sub))
         if not fotos:
-            tk.Label(lista, text="Nenhuma foto ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
-                pady=(40, 4))
-            tk.Label(lista, text="Clique em Gerar 10 fotos novas\nou em + Do PC." if Image is not None else
-                     "Clique em + Do PC e escolha\nimagens do computador.", font=p.fonte(-3),
-                     bg=t["bg"], fg=t["muted"]).pack()
+            self.estado_vazio(lista, "Nenhuma foto ainda", "Clique em Gerar 10 fotos novas ou em + Do PC."
+                              if Image is not None else "Clique em + Do PC e escolha imagens do computador.")
         grade = tk.Frame(lista, bg=t["bg"])
         grade.pack(fill="x")
         grade.columnconfigure((0, 1, 2), weight=1, uniform="f")
@@ -8868,10 +10384,8 @@ class PainelGravacoes:
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
         lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
         if not empresas:
-            tk.Label(lista, text="Nenhuma empresa ainda", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(
-                pady=(40, 4))
-            tk.Label(lista, text="Clique em + Imagem do CNPJ e escolha\no comprovante (PNG ou JPG).",
-                     font=p.fonte(-3), bg=t["bg"], fg=t["muted"]).pack()
+            self.estado_vazio(lista, "Nenhuma empresa ainda",
+                              "Clique em + Imagem do CNPJ e escolha o comprovante (PNG ou JPG).")
         for i, e in enumerate(empresas):
             borda = tk.Frame(lista, bg=t["border"])
             borda.pack(fill="x", pady=(0, 8))
@@ -9023,7 +10537,7 @@ class PainelGravacoes:
         m = self.p.novo_menu()
         if self.cfg.get("email_token"):
             m.add_command(label="Atualizar agora", command=self.atualizar_emails)
-            m.add_command(label="Trocar servidor ou token…", command=self.trocar_servidor)
+            m.add_command(label="Trocar endereço ou chave…", command=self.trocar_servidor)
             m.add_command(label="Desconectar", command=self.desconectar)
             m.add_separator()
         if self.cfg["emails_ocultos"]:
@@ -9067,7 +10581,7 @@ class PainelGravacoes:
         self.construir()
 
     def desconectar(self):
-        if not messagebox.askyesno("Desconectar", "Desconectar do painel de e-mails e apagar o token deste PC?",
+        if not messagebox.askyesno("Desconectar", "Desconectar do painel de e-mails e apagar a chave deste PC?",
                                    parent=self.win):
             return
         self.trocar_servidor()
@@ -9079,12 +10593,12 @@ class PainelGravacoes:
         caixa.pack(fill="both", expand=True)
         tk.Label(caixa, text="Conectar ao painel de e-mails", font=p.fonte(1, "bold"), bg=t["bg"], fg=t["text"],
                  anchor="w").pack(fill="x", pady=(14, 2))
-        tk.Label(caixa, text="Use o mesmo endereço e token do site Caixa de Recebimento.", font=p.fonte(-4),
+        tk.Label(caixa, text="Use o mesmo endereço e a mesma chave do site Caixa de Recebimento.", font=p.fonte(-4),
                  bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=250).pack(fill="x", pady=(0, 10))
         campos = {}
         for chave, rotulo, valor, oculto in (
-                ("api", "Endereço da API", self.cfg.get("email_api") or EMAIL_API_PADRAO, False),
-                ("tok", "Token de acesso", "", True)):
+                ("api", "Endereço do site", self.cfg.get("email_api") or EMAIL_API_PADRAO, False),
+                ("tok", "Chave de acesso", "", True)):
             tk.Label(caixa, text=rotulo, font=p.fonte(-3, "bold"), bg=t["bg"], fg=t["text"], anchor="w").pack(
                 fill="x", pady=(4, 2))
             moldura = tk.Frame(caixa, bg=t["border"])
@@ -9102,7 +10616,7 @@ class PainelGravacoes:
                                     fonte=p.fonte(-1, "bold"), pady=8)
         self.btn_conectar.pack(fill="x", pady=(12, 0))
         self.lbl_conexao.pack(fill="x", pady=(6, 0))
-        tk.Label(caixa, text="O token fica salvo só neste PC (no textos.json, ao lado do painel).", font=p.fonte(-5),
+        tk.Label(caixa, text="A chave fica salva só neste PC, ao lado do painel.", font=p.fonte(-5),
                  bg=t["bg"], fg=t["muted"], anchor="w", justify="left", wraplength=250).pack(fill="x", pady=(10, 0))
         for ent in campos.values():
             ent.bind("<Return>", lambda e: self.conectar(campos))
@@ -9112,7 +10626,7 @@ class PainelGravacoes:
         api = campos["api"].get().strip().rstrip("/")
         tok = campos["tok"].get().strip()
         if not api or not tok:
-            self.lbl_conexao.configure(text="Preencha o endereço e o token.")
+            self.lbl_conexao.configure(text="Preencha o endereço e a chave.")
             return
         self.btn_conectar.label.configure(text="Conectando…")
         self.lbl_conexao.configure(text="")
@@ -9123,7 +10637,7 @@ class PainelGravacoes:
                 pedir_api(api, tok, "/ping")
                 ui.put(("email_ping", True, api, tok, ""))
             except ApiErro as e:
-                ui.put(("email_ping", False, api, tok, "Token inválido." if e.auth else f"Não foi possível: {e}."))
+                ui.put(("email_ping", False, api, tok, "Chave inválida." if e.auth else f"Não foi possível: {e}."))
         threading.Thread(target=testar, daemon=True).start()
 
     def resposta_conexao(self, ok, api, tok, erro):
@@ -9287,12 +10801,7 @@ class PainelGravacoes:
         p.botao(topo, "Mostrar todos" if so_livres else "Só sem conta", self.alternar_so_livres,
                 fonte=p.fonte(-4), pady=5).grid(row=0, column=1, sticky="ew")
 
-        barra = tk.Frame(w, bg=t["bg"])
-        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
-        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
-        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
-        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left", wraplength=240)
-        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.rodape_status()
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
 
         def largura(lw):
@@ -9497,6 +11006,7 @@ class PainelGravacoes:
     def menu_geral(self, widget):
         m = self.p.novo_menu()
         m.add_command(label="Nova pasta…", command=self.nova_pasta)
+        m.add_command(label="🧩 Montar gravação em blocos…", command=self.abrir_editor)
         m.add_command(label="Importar gravações…", command=self.importar)
         m.add_command(label="Abrir a pasta das gravações", command=self.abrir_pasta)
         m.add_command(label="Apagar gravações…", command=self.apagar_varias)
@@ -9522,6 +11032,8 @@ class PainelGravacoes:
     def menu_pasta(self, e, pasta, nomes):
         m = self.p.novo_menu()
         m.add_command(label="Gravar nova aqui", command=lambda: self.botao_gravar(pasta))
+        m.add_command(label="🧩 Montar em blocos aqui", command=lambda: (setattr(self, "pasta_sel", pasta),
+                                                                         self.abrir_editor()))
         m.add_command(label="Renomear pasta…", command=lambda: self.renomear_pasta(pasta))
         m.add_separator()
         m.add_command(label="Apagar pasta", command=lambda: self.apagar_pasta(pasta, nomes))
@@ -9535,6 +11047,7 @@ class PainelGravacoes:
         m.add_command(label="▶ Replay", command=lambda: self.repetir(pasta, nome))
         m.add_command(label="Testar até a caixa", command=lambda: self.testar(pasta, nome))
         m.add_separator()
+        m.add_command(label="🧩 Editar em blocos…", command=lambda: self.abrir_editor(pasta, nome))
         m.add_command(label="Tecla de atalho…", command=lambda: self.editar_atalho(pasta, nome))
         m.add_command(label="Renomear…", command=lambda: self.renomear(pasta, nome))
         outras = [p for p, _ in listar_gravacoes() if p != pasta]
@@ -9690,26 +11203,21 @@ class PainelGravacoes:
 
         self.construido_em = time.monotonic()
         aba = self.cfg.get("aba_direita", "gravacoes")
-        cab = tk.Frame(w, bg=t["bg"])
-        cab.pack(fill="x", padx=14, pady=(12, 0))
-        menus = {"gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
-                 "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos,
-                 "empresa": self.menu_empresa}
-        mais = p.botao(cab, "⋯", lambda: menus.get(aba, self.menu_geral)(mais), "icone", fonte=p.fonte(2),
-                       padx=4, pady=0)
-        mais.pack(side="right", anchor="n")  # empacotado antes das abas: nunca fica de fora da janela
-        abas = tk.Frame(cab, bg=t["border"], padx=1, pady=1)
-        abas.pack(side="left", fill="x", expand=True)
-        abas.columnconfigure((0, 1, 2), weight=1, uniform="aba")
-        for n, (chave, nome) in enumerate(ABAS):  # duas linhas de três
-            on = chave == aba
-            lbl = tk.Label(abas, text=nome, font=p.fonte(-3, "bold" if on else "normal"), padx=3, pady=4,
-                           bg=t["badge_bg"] if on else t["surface"], fg=t["badge_fg"] if on else t["muted"],
-                           cursor="hand2")
-            lbl.grid(row=n // 3, column=n % 3, sticky="nsew", padx=(0 if n % 3 == 0 else 1, 0),
-                     pady=(0 if n < 3 else 1, 0))
-            lbl.bind("<Button-1>", lambda e, c=chave: self.mudar_aba(c))
-        construtores = {"emails": self.construir_emails, "senhas": self.construir_senhas,
+        p.construir_topo()  # as abas ficam no topo da janela única (mudar de aba por aqui também atualiza)
+        p.mostrar_area(self)
+        if aba == "mensagens":  # a aba Mensagens é do painel principal; esta área fica escondida
+            return
+        no_cadastro = aba in dict(CADASTRO)
+        if no_cadastro:  # Senhas · Bio · Fotos, como botões de troca embaixo das abas
+            seg = tk.Frame(w, bg=t["bg"])
+            seg.pack(fill="x", padx=14, pady=(10, 0))
+            seg.columnconfigure(tuple(range(len(CADASTRO))), weight=1, uniform="seg")
+            for k, (chave, nome) in enumerate(CADASTRO):
+                on = chave == aba
+                b = p.botao(seg, nome, lambda c=chave: self.mudar_aba(c), "primario" if on else "neutro",
+                            fonte=p.fonte(-3, "bold" if on else "normal"), padx=2, pady=5)
+                b.grid(row=0, column=k, sticky="ew", padx=(0 if k == 0 else 4, 0))
+        construtores = {"proxies": self.construir_proxies, "status": self.construir_status, "emails": self.construir_emails, "senhas": self.construir_senhas,
                         "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos,
                         "empresa": self.construir_empresa}
         if aba in construtores:
@@ -9723,13 +11231,7 @@ class PainelGravacoes:
                                 justify="left", wraplength=240)
         self.lbl_sub.pack(fill="x", padx=14, pady=(2, 10))
 
-        barra = tk.Frame(w, bg=t["bg"])
-        barra.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
-        self.lbl_ponto = tk.Label(barra, text="●", font=p.fonte(-6), bg=t["bg"])
-        self.lbl_ponto.pack(side="left", anchor="n", pady=(1, 0))
-        self.lbl_status = tk.Label(barra, font=p.fonte(-5), bg=t["bg"], anchor="w", justify="left",
-                                   wraplength=240)
-        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.rodape_status()
 
         acoes = tk.Frame(w, bg=t["bg"])
         acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
@@ -9752,13 +11254,15 @@ class PainelGravacoes:
                                                           padx=(0, 6))
             p.botao(acoes, "+ Pasta", self.nova_pasta, fonte=p.fonte(-1), pady=8).grid(
                 row=0, column=2, sticky="ew")
+            p.botao(acoes, "🧩 Montar em blocos", lambda: self.abrir_editor(), fonte=p.fonte(-2, "bold"),
+                    pady=6).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
             p.botao(acoes, "🗑 Apagar gravações…", self.apagar_varias, fonte=p.fonte(-3), pady=4).grid(
-                row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+                row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         chave = self.cfg.get("velocidade_replay", VELOCIDADE_PADRAO)
         curto = {"igual": "igual à gravação", "2x": "2× mais rápido", "rapido": "rápido"}.get(chave, chave)
         espera = p.botao(acoes, f"Velocidade do replay: {curto}  ▾",
                          lambda: self.menu_espera(espera), "icone", fonte=p.fonte(-4), pady=4)
-        espera.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        espera.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
 
         def largura(lw):
@@ -9778,9 +11282,8 @@ class PainelGravacoes:
             if pasta not in self.cfg["pastas_fechadas"]:
                 for nome in nomes:
                     self.linha_gravacao(lista, pasta, nome)
-        tk.Label(lista, text="Clique ou ▶: roda agora, ao vivo · botão direito: usar antes das mensagens, tecla "
-                 "de atalho, renomear, mover, duplicar, apagar.", font=p.fonte(-6), bg=t["bg"], fg=t["muted"], anchor="w",
-                 justify="left", wraplength=240).pack(fill="x", pady=(8, 8))
+        self.nota_rodape(lista, "Clique ou ▶: roda agora, ao vivo. Botão direito: usar antes das mensagens, tecla "
+                                "de atalho, editar em blocos, renomear, mover, duplicar, apagar.")
         self.status(self.status_txt, self.status_tipo)
 
 

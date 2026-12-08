@@ -28,14 +28,16 @@ Leia isto antes de mudar qualquer coisa no painel. Atualizado em 02/12/2026.
 | Parte | O que faz |
 |---|---|
 | Painel de mensagens (esquerda) | Textos prontos com um clique ou tecla; Colar, Enter; botão 🌐 Trocar proxy; ♻ limpar/reinstalar TikTok |
-| Painel da direita, aba Gravações | Grava toques no emulador e repete (replay) antes de cada mensagem |
+| Aba Gravações (janela única com abas, desde 07/12/2026) | Grava toques no emulador e repete (replay) antes de cada mensagem |
 | Aba E-mails | Caixa de Recebimento (API própria); botão ⟳ mostra só e-mails que ainda não viraram conta |
 | Aba Contas | Contas guardadas; assistente "Criar conta" passo a passo; 🗑 Excluir contas (escolhe várias) |
 | Assistente de conta | Data de nascimento → E-mail → Código → Senha → Bio → Foto, uma tecla (F11) por passo |
 | Abas Senhas, Bio, Fotos | Geradores e bancos para o cadastro |
 | Curtir automático (F7) | Toque duplo no vídeo do TikTok a cada N segundos |
+| Akmgen no emulador (pasta `akmgen/`, desde 07/12/2026) | 📱 aparelho novo (modelo, série, Android ID), 🔋 bateria simulada, 🧦 proxy SOCKS5 e 📲 criar o celular virtual; tudo em ⚙ → Ao ligar o emulador |
 
 Arquivos: `painel_textos.py` (tudo), `iniciar_tudo.py` (abre tudo e liga o emulador → `IniciarTudo.exe`),
+`akmgen/` (aparelho novo, bateria, SOCKS5 — era o Akmgen-Win solto, agora vai dentro do `.exe`),
 `textos.json` (configuração e dados, ao lado do `.exe`), `gravacoes/`, `fotos/`, `proxies_lista.txt`.
 
 ## Decisões técnicas que não podem ser desfeitas sem cuidado
@@ -52,7 +54,16 @@ Arquivos: `painel_textos.py` (tudo), `iniciar_tudo.py` (abre tudo e liga o emula
   (sincronizava o tempo todo e atualizaria o TikTok sozinha, estragando as gravações). Ao mudar essas listas,
   suba `VERSAO_LEVE` para os aparelhos já leves receberem a lista nova. Desligar com `"emulador_leve": false`;
   reativar um app com `adb shell pm enable <pacote>`.
-- **Proxy só HTTP.** O proxy do Android (`settings global http_proxy`) não aceita SOCKS. Proxies grátis
+- **📱 Aparelho novo vem desligado.** Trocar a identidade no meio do uso pode derrubar a conta logada do cliente,
+  então `emu_aparelho_novo` começa em `false` e ele liga quando quiser (⚙). A 🔋 bateria simulada vem ligada: não
+  mexe em conta nenhuma. E o aparelho novo **não** apaga os dados do TikTok — isso é só o botão ♻.
+- **Imagem com Play Store não deixa trocar o modelo.** O `Celular_Painel` usa `google_apis_playstore` (a Play Store
+  fornece serviços que a verificação do TikTok usa), e nela o adb não vira root: do 📱 aparelho novo só o número
+  de telefone pega. O Android ID que os apps veem (por app, desde o Android 8) só muda zerando o emulador: é o
+  botão ♻ → 📱 Aparelho novo de verdade (zera e reinstala o TikTok e o Studio da pasta `apps` sozinho).
+  Trocar a imagem por `google_apis` ganharia modelo e Android ID sem reinstalar, mas perderia a Play Store.
+- **Proxy só HTTP (o SOCKS5 vai pela ponte).** O proxy do Android (`settings global http_proxy`) não aceita SOCKS:
+  os `socks5://` da lista funcionam porque a ponte do painel converte (pasta `akmgen/`). Proxies grátis
   caem rápido: o botão testa antes de aplicar e baixa listas novas quando nenhum funciona.
 - **Ler a tela leva ~3 s** (é o `uiautomator` do Android). Já está numa chamada só; não dá para baixar
   mais sem um app de acessibilidade instalado no emulador.
