@@ -2001,6 +2001,8 @@ class Adb:
         self.waydroid = bool(LINUX and wd and wd.instalado())  # Linux: o "emulador" é o Waydroid
         self.serial_wd = None  # "IP:5555" do Waydroid quando ligado
         self.adbkb_ativo = False
+        self._sem_wl_copy = bool(LINUX and wd and not shutil.which("wl-copy"))
+        self._texto_fallback = None  # texto para digitar via input text quando wl-copy não está instalado
         self.parar = threading.Event()  # interrompe o replay dos passos
         self.fila_cmd = queue.Queue()
         self.codigos = queue.Queue()  # código do e-mail que a pessoa põe na caixinha do painel (login)
@@ -2398,7 +2400,12 @@ class Adb:
         inicio = time.monotonic()
         self.antes_do_texto(passos)  # esse tempo já conta para a área de transferência sincronizar
         time.sleep(max(0, atraso_s - (time.monotonic() - inicio)))
-        self.tecla(KEYCODE_PASTE)
+        fallback = getattr(self, "_texto_fallback", None)
+        if fallback:
+            self._texto_fallback = None
+            self.shell("input", "text", self._texto_shell(self._sem_acento(fallback)))
+        else:
+            self.tecla(KEYCODE_PASTE)
         if enter:
             time.sleep(0.2)
             self.tecla(KEYCODE_ENTER)
@@ -3763,9 +3770,12 @@ class Adb:
             self.digitar(texto, False, resumo)
         else:
             self.colar(False, atraso_s, resumo)
-            if campo and not self.texto_no_campo(tipo, texto):  # não entrou: tenta colar mais uma vez
+            if campo and not self.texto_no_campo(tipo, texto):  # não entrou: tenta mais uma vez
                 time.sleep(1.0)
-                self.tecla(KEYCODE_PASTE)
+                if getattr(self, "_sem_wl_copy", False):
+                    self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
+                else:
+                    self.tecla(KEYCODE_PASTE)
                 if not self.texto_no_campo(tipo, texto):
                     self.ui.put(("campo_vazio", tipo))
                     return
@@ -4236,7 +4246,10 @@ class Adb:
         self.colar(False, atraso_s, "bio")
         if not self.texto_no_campo("bio", texto):
             time.sleep(1.0)
-            self.tecla(KEYCODE_PASTE)
+            if getattr(self, "_sem_wl_copy", False):
+                self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
+            else:
+                self.tecla(KEYCODE_PASTE)
             if not self.texto_no_campo("bio", texto):
                 return self.ui.put(("perfil", "bio", False, "o texto não chegou ao emulador"))
         if not self.esperar_tocar("salvar", 8):
@@ -5006,7 +5019,11 @@ class Adb:
     def vigiar_travamento(self):
         """Chamado a cada minuto. O emulador ligado que não responde (o Android travou, ou o adb embolou):
         na 2ª vez reinicia o adb; na 3ª fecha o emulador e liga de novo (cold boot). Manda ("emulador", ...)."""
-        if not self._qemu_rodando() or time.monotonic() < self.mexendo_emulador_ate:
+        if time.monotonic() < self.mexendo_emulador_ate:
+            self.falhas_resposta = 0
+            return
+        rodando = self._qemu_rodando() if not self.waydroid else (wd and wd.ligado(wd.status()))
+        if not rodando:
             self.falhas_resposta = 0
             return
         try:
@@ -5020,8 +5037,12 @@ class Adb:
         self.falhas_resposta += 1
         if self.falhas_resposta == 2:
             registrar("emulador sem resposta: reiniciando o adb")
-            subprocess.run(["taskkill", "/F", "/IM", "adb.exe"], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+            if self.waydroid:
+                subprocess.run([self.caminho, "kill-server"], capture_output=True, timeout=15)
+                subprocess.run([self.caminho, "start-server"], capture_output=True, timeout=15)
+            else:
+                subprocess.run(["taskkill", "/F", "/IM", "adb.exe"], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
             self._serial_guardado = (None, 0.0)
             return
         if self.falhas_resposta < 3:
@@ -5031,10 +5052,14 @@ class Adb:
         self.ui.put(("emulador", "ligando", ""))
         self.avisar("O emulador travou (não respondia). Estou fechando e ligando de novo… espere 1 minuto.",
                     erro=True)
-        for exe in ("qemu-system-x86_64.exe", "emulator.exe", "adb.exe"):
-            subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        time.sleep(3)
+        if self.waydroid:
+            subprocess.run(["waydroid", "session", "stop"], capture_output=True, timeout=60)
+            time.sleep(3)
+        else:
+            for exe in ("qemu-system-x86_64.exe", "emulator.exe", "adb.exe"):
+                subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            time.sleep(3)
         try:
             self._ligar_emulador(self.cfg.get("avd"), ["-no-snapshot-load"],
                                  aviso="Ligando o emulador de novo (estava travado)…")
@@ -5942,7 +5967,11 @@ class Painel:
             side="left", fill="x", expand=True)
         d.bind("<Return>", salvar)
         d.bind("<Escape>", cancelar)
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         ent.focus_set()
         ent.select_range(0, "end")
 
@@ -6682,8 +6711,10 @@ class Painel:
         self.root.clipboard_clear()
         self.root.clipboard_append(texto)
         self.root.update()
+        self.adb._texto_fallback = None
         if LINUX and wd:  # o painel roda no XWayland; o Waydroid lê a área de transferência do Wayland
-            wd.copiar_wayland(texto)
+            if not wd.copiar_wayland(texto):
+                self.adb._texto_fallback = texto
 
     def botao_colar(self):
         if self.cfg["modo"] == "digitar":  # jogo que bloqueia colar: digita o que está copiado no PC
@@ -6698,9 +6729,21 @@ class Painel:
             return
         self.anotar("botao_colar")
         passos = None if self.gravando_ou_rodando() else self.passos_ativos()
-        self.adb.agendar(lambda: (self.adb.parar.clear(), self.adb.antes_do_texto(passos),
-                                  self.adb.tecla(KEYCODE_PASTE),
-                                  self.adb.avisar("Colar enviado.")))
+        precisa_fallback = LINUX and wd and not shutil.which("wl-copy")
+        if precisa_fallback:
+            try:
+                texto = self.root.clipboard_get()
+            except tk.TclError:
+                texto = ""
+            if not texto.strip():
+                self.status("Não há texto copiado no PC.", "erro")
+                return
+            self.copiar(texto)
+            self.adb.agendar(self.adb.colar, False, 0.4, "Colar", passos)
+        else:
+            self.adb.agendar(lambda: (self.adb.parar.clear(), self.adb.antes_do_texto(passos),
+                                      self.adb.tecla(KEYCODE_PASTE),
+                                      self.adb.avisar("Colar enviado.")))
 
     def botao_enter(self):
         self.anotar("botao_enter")
@@ -7176,7 +7219,11 @@ class Painel:
             side="left", fill="x", expand=True)
         d.bind("<Control-Return>", salvar)
         d.bind("<Escape>", esc)
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         txt.focus_set()
         if capturar:
             d.after(150, iniciar_captura)
@@ -8045,7 +8092,11 @@ class PainelGravacoes:
         btn_apagar.pack(side="left", fill="x", expand=True)
         atualizar()
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         (lb or d).focus_set()
 
     def exportar(self, pasta, nome):
@@ -8246,7 +8297,11 @@ class PainelGravacoes:
         p.botao(d, "Voltar às listas padrão", padrao, "icone", fonte=p.fonte(-4), pady=2).pack(fill="x", pady=(6, 0))
         d.bind("<Control-Return>", salvar)
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         return d
 
     def construir_senhas(self):
@@ -8464,7 +8519,11 @@ class PainelGravacoes:
             side="left", fill="x", expand=True)
         d.bind("<Return>", salvar)
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         ent_email.focus_set()
         return d
 
@@ -8574,7 +8633,11 @@ class PainelGravacoes:
         caixa.bind("<KeyRelease>", conferir)
         caixa.bind("<<Paste>>", lambda e: d.after(50, conferir))
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         caixa.focus_set()
         conferir()
         if RE_EMAIL.search(self._area_de_transferencia()):
@@ -8670,7 +8733,11 @@ class PainelGravacoes:
         btn_excluir.pack(side="left", fill="x", expand=True)
         atualizar()
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         lb.focus_set()
 
     def alternar_senha_visivel(self, i, lbl, senha):
@@ -8931,7 +8998,11 @@ class PainelGravacoes:
         btn.pack(side="left", fill="x", expand=True)
         atualizar()
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         lb.focus_set()
 
     def fila_seguir(self, fila):
@@ -9498,7 +9569,11 @@ class PainelGravacoes:
         d.bind("<Destroy>", ao_fechar)
         d.bind("<Return>", salvar)
         d.bind("<Escape>", esc)
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         d.after(150, iniciar if not atalho[0] else (lambda: None))
         return d
 
@@ -10135,7 +10210,11 @@ class PainelGravacoes:
         p.botao(linha, "Adicionar e testar", salvar, "primario", fonte=p.fonte(0, "bold"), pady=8).pack(
             side="left", fill="x", expand=True)
         d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         txt.focus_set()
 
     def mudar_dns(self, valor, nome):
@@ -11518,7 +11597,11 @@ class PainelGravacoes:
         d.bind("<Destroy>", ao_fechar)
         d.bind("<Control-Return>", salvar)
         d.bind("<Escape>", esc)
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         d.after(150, iniciar if not atalho[0] else (lambda: None))
         return d
 
@@ -11641,7 +11724,11 @@ class PainelGravacoes:
         d.bind("<Return>", ok)
         d.bind("<Escape>", cancelar)
         d.protocol("WM_DELETE_WINDOW", cancelar)
-        d.grab_set()
+        d.update_idletasks()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            d.after(100, lambda: d.grab_set() if d.winfo_exists() else None)
         ent.focus_set()
         ent.select_range(0, "end")
         return d
