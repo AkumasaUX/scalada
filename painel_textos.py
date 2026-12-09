@@ -1791,9 +1791,20 @@ $res.Lines | % { $_.Text }
 
 
 def ler_texto_imagem(caminho):
-    """Texto da imagem pelo leitor do Windows. Levanta OSError se não der."""
+    """Texto da imagem por OCR. Windows: leitor nativo. Linux: Tesseract."""
+    if LINUX:
+        if not shutil.which("tesseract"):
+            raise OSError("o Tesseract não está instalado (sudo apt install tesseract-ocr tesseract-ocr-por)")
+        try:
+            r = subprocess.run(["tesseract", os.path.abspath(caminho), "stdout", "-l", "por+eng"],
+                               capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise OSError("o leitor de imagem demorou demais")
+        if r.returncode != 0 and not r.stdout.strip():
+            raise OSError("o Tesseract falhou: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+        return r.stdout
     if not WINDOWS:
-        raise OSError("o leitor de imagem só funciona no Windows")
+        raise OSError("o leitor de imagem não é suportado neste sistema")
     script = os.path.join(tempfile.gettempdir(), "painel_ocr.ps1")
     with open(script, "w", encoding="utf-8-sig") as f:
         f.write(OCR_PS)
@@ -1820,8 +1831,33 @@ OCR_POS_PS = OCR_PS.replace("$res.Lines | % { $_.Text }", r'''$res.Lines | % {
 
 def ler_textos_com_posicao(caminho):
     """Linhas de texto da imagem com o retângulo de cada uma: [(x1, y1, x2, y2, texto)]."""
+    if LINUX:
+        if not shutil.which("tesseract"):
+            raise OSError("o Tesseract não está instalado (sudo apt install tesseract-ocr tesseract-ocr-por)")
+        try:
+            r = subprocess.run(["tesseract", os.path.abspath(caminho), "stdout", "-l", "por+eng", "tsv"],
+                               capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise OSError("o leitor de imagem demorou demais")
+        linhas_por_bloco = {}
+        for row in r.stdout.splitlines()[1:]:
+            cols = row.split("\t")
+            if len(cols) < 12 or not cols[11].strip():
+                continue
+            bloco = (cols[1], cols[2], cols[3], cols[4])
+            x, y, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+            linhas_por_bloco.setdefault(bloco, []).append((x, y, x + w, y + h, cols[11].strip()))
+        resultado = []
+        for palavras in linhas_por_bloco.values():
+            x1 = min(p[0] for p in palavras)
+            y1 = min(p[1] for p in palavras)
+            x2 = max(p[2] for p in palavras)
+            y2 = max(p[3] for p in palavras)
+            texto = " ".join(p[4] for p in palavras)
+            resultado.append((x1, y1, x2, y2, texto))
+        return resultado
     if not WINDOWS:
-        raise OSError("o leitor de imagem só funciona no Windows")
+        raise OSError("o leitor de imagem não é suportado neste sistema")
     script = os.path.join(tempfile.gettempdir(), "painel_ocr_pos.ps1")
     with open(script, "w", encoding="utf-8-sig") as f:
         f.write(OCR_POS_PS)
