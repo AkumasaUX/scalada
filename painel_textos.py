@@ -54,6 +54,14 @@ WINDOWS = sys.platform == "win32"
 LINUX = sys.platform.startswith("linux")
 import editor_blocos as eb  # editor de blocos das gravações (editor_blocos.py, ao lado do painel)
 
+_pasta_pai = os.path.dirname(PASTA)
+if _pasta_pai not in sys.path:
+    sys.path.insert(0, _pasta_pai)
+try:
+    from caixinhas_fofas import caixinhas as caixinhas_mod
+except ImportError:
+    caixinhas_mod = None
+
 try:  # Waydroid e teclas globais no Linux (waydroid_linux.py, ao lado do painel)
     import waydroid_linux as wd
 except ImportError:
@@ -5527,6 +5535,8 @@ class Painel:
                     self.status(aviso, "ok")
                     if self.pg:
                         self.pg.status(aviso, "ok")
+                elif msg[0] == "caixinhas_d1" and self.pg:
+                    self.pg.cx_resultado_d1(*msg[1:])
                 elif msg[0] == "email_status":
                     self.receber_emails(msg[1])
                 elif msg[0] == "email_erro":
@@ -7453,7 +7463,7 @@ class Painel:
 
 ABAS = (("mensagens", "Mensagens"), ("gravacoes", "Gravações"), ("emails", "E-mails"),
         ("contas", "Contas"), ("cadastro", "Cadastro"), ("empresa", "Empresa"), ("status", "📱 Status"),
-        ("proxies", "🌐 Proxies"))
+        ("proxies", "🌐 Proxies"), ("caixinhas", "✉️ Caixinhas"))
 # A aba Cadastro junta três: o que fica salvo em aba_direita continua sendo uma delas
 CADASTRO = (("senhas", "🔐 Senhas"), ("bio", "✍ Bio"), ("fotos", "📷 Fotos"))
 DICAS_ABA = {
@@ -7467,6 +7477,7 @@ DICAS_ABA = {
     "bio": "Clique numa frase para colar no emulador. Sortear escolhe uma para você.",
     "fotos": "Clique numa foto para mandá-la à galeria do emulador.",
     "empresa": "Ponha a imagem do comprovante de CNPJ: o painel lê os dados e cada um ganha um botão Colar.",
+    "caixinhas": "Cada lote junta contas para mandar ao cliente pela nuvem.",
 }
 
 
@@ -8092,7 +8103,7 @@ class PainelGravacoes:
         """O ⋯ do topo: o menu da aba que está aberta."""
         menus = {"proxies": self.menu_proxies_aba, "status": self.menu_status, "gravacoes": self.menu_geral, "emails": self.menu_emails, "senhas": self.menu_senhas,
                  "contas": self.menu_contas, "bio": self.menu_bio, "fotos": self.menu_fotos,
-                 "empresa": self.menu_empresa}
+                 "empresa": self.menu_empresa, "caixinhas": self.menu_caixinhas}
         menus.get(self.cfg.get("aba_direita"), self.menu_geral)(widget)
 
     def mudar_aba(self, aba):
@@ -9259,13 +9270,15 @@ class PainelGravacoes:
                                                                  pady=(4, 0))
         p.botao(botoes, "Pelo Chrome", lambda: self.entrar_pelo_chrome(c), "neutro",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=1, sticky="ew", pady=(4, 0))
+        p.botao(botoes, "→ Caixinhas", lambda: self._enviar_conta_para_caixinhas(c), "neutro",
+                fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         if not self.gravacao:  # um botão ⚡ por gravação que faz login etc.: faz tudo com esta conta
             for k, (pasta, nome) in enumerate(getattr(self, "_grav_conta", [])[:3]):
                 feita = nome in (c.get("feitas") or {})
                 p.botao(botoes, f"⚡ {nome}" + ("  ✓ feita" if feita else ""),
                         lambda pasta=pasta, nome=nome: self.rodar_gravacao(pasta, nome, c),
                         "primario", fonte=p.fonte(-4, "bold"), pady=5, padx=4).grid(
-                    row=2 + k, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+                    row=3 + k, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         for wdg in (corpo, topo, onde, quando, email, linha, senha):
             wdg.bind("<Button-3>", lambda e: self.menu_login(e, i))
 
@@ -10948,6 +10961,353 @@ class PainelGravacoes:
             self.contas_abertas.add(email)
         self.construir()
 
+    # ---------- aba Caixinhas ----------
+
+    def _carregar_cloudflare_cfg(self):
+        arq = os.path.join(os.path.dirname(PASTA), "caixinhas_fofas", "cloudflare.json")
+        try:
+            with open(arq, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def _carregar_caixinhas(self):
+        if not caixinhas_mod:
+            return {"abas": [{"nome": "Lote #1", "caixas": ["", "", ""]}], "mural": [], "aba_aberta": 0}
+        dados = caixinhas_mod.carregar()
+        dados["aba_aberta"] = min(max(dados.get("aba_aberta", 0), 0), len(dados["abas"]) - 1)
+        for aba in dados["abas"]:
+            while len(aba["caixas"]) % 3:
+                aba["caixas"].append("")
+            aba.setdefault("enviados", [])
+        return dados
+
+    def _salvar_caixinhas(self, dados):
+        if caixinhas_mod:
+            caixinhas_mod.ARQUIVO.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def _cx_contas(aba):
+        """(índice do bloco, e-mail, senha, app) de cada bloco, preenchido ou não."""
+        c = aba["caixas"]
+        return [(b // 3, c[b].strip(), c[b + 1].strip(), c[b + 2].strip()) for b in range(0, len(c) - 2, 3)]
+
+    @staticmethod
+    def _cx_chave(email, senha):
+        return f"{email.lower()}|{senha}"
+
+    def _cx_aba(self):
+        return self._cx_dados["abas"][self._cx_dados["aba_aberta"]]
+
+    def _cx_guardar_textos(self):
+        ws = getattr(self, "_cx_widgets", None)
+        if not ws or not all(e.winfo_exists() for _, e in ws):
+            return
+        caixas = self._cx_aba()["caixas"]
+        for i, e in ws:
+            if i < len(caixas):
+                caixas[i] = e.get()
+
+    def _cx_autosalvar(self, _=None):
+        if getattr(self, "_cx_after", None):
+            self.p.root.after_cancel(self._cx_after)
+
+        def salvar():
+            self._cx_after = None
+            self._cx_guardar_textos()
+            self._salvar_caixinhas(self._cx_dados)
+        self._cx_after = self.p.root.after(500, salvar)
+
+    def _cx_salvar_e_redesenhar(self):
+        self._salvar_caixinhas(self._cx_dados)
+        self.construir()
+
+    # --- ações
+
+    def _cx_colar(self, entry):
+        texto = entry.get().strip()
+        if texto:
+            self._cx_guardar_textos()
+            self._salvar_caixinhas(self._cx_dados)
+            self.p.enviar_texto(texto, gravacao=False)
+
+    def _cx_abrir(self, n):
+        self._cx_guardar_textos()
+        self._cx_abertas = {n}
+        self._cx_foco = n
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_adicionar_conta(self):
+        self._cx_guardar_textos()
+        aba = self._cx_aba()
+        aba["caixas"].extend(["", "", ""])
+        self._cx_abrir(len(aba["caixas"]) // 3 - 1)
+
+    def _cx_excluir_conta(self, n):
+        self._cx_guardar_textos()
+        aba = self._cx_aba()
+        _, email, senha, app = self._cx_contas(aba)[n]
+        if (email or senha) and not messagebox.askyesno(
+                "Excluir conta", f"Tirar {email or 'esta conta'} do {aba['nome']}?", parent=self.p.root):
+            return
+        if len(aba["caixas"]) <= 3:
+            aba["caixas"] = ["", "", ""]
+        else:
+            del aba["caixas"][n * 3:n * 3 + 3]
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_limpar_enviadas(self):
+        self._cx_guardar_textos()
+        aba = self._cx_aba()
+        feitos = set(aba["enviados"])
+        resto = [x for _, e, s, a in self._cx_contas(aba)
+                 if (e or s) and self._cx_chave(e, s) not in feitos for x in (e, s, a)]
+        aba["caixas"] = resto or ["", "", ""]
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_mudar_aba(self, i):
+        self._cx_guardar_textos()
+        self._cx_dados["aba_aberta"] = i
+        self._cx_abertas = set()
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_nova_aba(self):
+        from tkinter import simpledialog
+        dados = self._cx_dados
+        nome = simpledialog.askstring("Novo lote", "Nome do lote:", parent=self.p.root,
+                                      initialvalue=f"Lote #{len(dados['abas']) + 1}")
+        if not nome or not nome.strip():
+            return
+        self._cx_guardar_textos()
+        dados["abas"].append({"nome": nome.strip(), "caixas": ["", "", ""], "enviados": []})
+        dados["aba_aberta"] = len(dados["abas"]) - 1
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_renomear_aba(self, i):
+        from tkinter import simpledialog
+        dados = self._cx_dados
+        nome = simpledialog.askstring("Renomear lote", "Novo nome:", parent=self.p.root,
+                                      initialvalue=dados["abas"][i]["nome"])
+        if nome and nome.strip():
+            self._cx_guardar_textos()
+            dados["abas"][i]["nome"] = nome.strip()
+            self._cx_salvar_e_redesenhar()
+
+    def _cx_apagar_aba(self, i):
+        dados = self._cx_dados
+        if len(dados["abas"]) <= 1 or not messagebox.askyesno(
+                "Apagar lote", f"Apagar o {dados['abas'][i]['nome']} e as contas dele?", parent=self.p.root):
+            return
+        self._cx_guardar_textos()
+        del dados["abas"][i]
+        if dados["aba_aberta"] >= i and dados["aba_aberta"] > 0:
+            dados["aba_aberta"] -= 1
+        self._cx_widgets = []
+        self._cx_salvar_e_redesenhar()
+
+    def _cx_menu_aba(self, evento, i):
+        menu = tk.Menu(self.p.root, tearoff=0)
+        menu.add_command(label="Renomear lote…", command=lambda: self._cx_renomear_aba(i))
+        menu.add_command(label="Apagar lote", command=lambda: self._cx_apagar_aba(i),
+                         state="normal" if len(self._cx_dados["abas"]) > 1 else "disabled")
+        menu.tk_popup(evento.x_root, evento.y_root)
+
+    def menu_caixinhas(self, widget):
+        m = self.p.novo_menu()
+        i = self._cx_dados["aba_aberta"]
+        m.add_command(label="Novo lote…", command=self._cx_nova_aba)
+        m.add_command(label="Renomear este lote…", command=lambda: self._cx_renomear_aba(i))
+        m.add_command(label="Tirar as contas já enviadas", command=self._cx_limpar_enviadas)
+        m.add_separator()
+        m.add_command(label="Apagar este lote", command=lambda: self._cx_apagar_aba(i),
+                      state="normal" if len(self._cx_dados["abas"]) > 1 else "disabled")
+        self.popup(m, widget)
+
+    # --- nuvem (Cloudflare D1)
+
+    def _cx_enviar_lote_d1(self):
+        self._cx_guardar_textos()
+        aba = self._cx_aba()
+        feitos = set(aba["enviados"])
+        novas = [(aba["nome"], e, s, a) for _, e, s, a in self._cx_contas(aba)
+                 if (e or s) and self._cx_chave(e, s) not in feitos]
+        if not novas:
+            self.status("Nada novo para enviar: as contas deste lote já estão na nuvem.", "erro")
+            return
+        cf = self._carregar_cloudflare_cfg()
+        if not cf:
+            self.status("Falta o arquivo caixinhas_fofas/cloudflare.json.", "erro")
+            return
+        self._salvar_caixinhas(self._cx_dados)
+        self._cx_enviando = True
+        self.status(f"Enviando {len(novas)} conta(s) para a nuvem…")
+        self.construir()
+        threading.Thread(target=self._cx_enviar_d1_thread, args=(cf, novas, aba["nome"]), daemon=True).start()
+
+    def _cx_enviar_d1_thread(self, cf, contas, nome_lote):
+        import urllib.request
+        agora = time.strftime("%Y-%m-%d %H:%M:%S")
+        params = [v for lote, e, s, a in contas for v in (lote, e, s, a, agora)]
+        sql = ("INSERT INTO contas (lote, email, senha, onde, enviado_em) VALUES "
+               + ", ".join(["(?, ?, ?, ?, ?)"] * len(contas)))
+        url = f"https://api.cloudflare.com/client/v4/accounts/{cf['account_id']}/d1/database/{cf['d1_id']}/query"
+        req = urllib.request.Request(url, data=json.dumps({"sql": sql, "params": params}).encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {cf['api_token']}",
+                                              "Content-Type": "application/json"})
+        chaves = [self._cx_chave(e, s) for _, e, s, _a in contas]
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                r = json.loads(resp.read())
+            if r.get("success"):
+                msg = f"{len(contas)} conta(s) do {nome_lote} na nuvem ✓"
+                self.p.ui.put(("caixinhas_d1", "ok", msg, nome_lote, chaves))
+            else:
+                erro = (r.get("errors") or [{}])[0].get("message", "erro desconhecido")
+                self.p.ui.put(("caixinhas_d1", "erro", f"Nuvem: {erro}", nome_lote, []))
+        except Exception as e:
+            self.p.ui.put(("caixinhas_d1", "erro", f"Não consegui enviar: {e}", nome_lote, []))
+
+    def cx_resultado_d1(self, tipo, texto, nome_lote, chaves):
+        self._cx_enviando = False
+        if chaves:
+            dados = self._carregar_caixinhas()
+            for aba in dados["abas"]:
+                if aba["nome"] == nome_lote:
+                    aba["enviados"] = list(dict.fromkeys(aba["enviados"] + chaves))
+            self._salvar_caixinhas(dados)
+        self.status(texto, tipo)
+        if self.cfg.get("aba_direita") == "caixinhas":
+            self.construir()
+
+    # --- tela
+
+    def construir_caixinhas(self):
+        p, t, w = self.p, self.p.t, self.win
+        if getattr(self, "_cx_after", None):  # o que estava digitado entra antes de redesenhar
+            p.root.after_cancel(self._cx_after)
+            self._cx_after = None
+            self._cx_guardar_textos()
+            self._salvar_caixinhas(self._cx_dados)
+        dados = self._carregar_caixinhas()
+        self._cx_dados = dados
+        self._cx_widgets = []
+        aba = self._cx_aba()
+        contas = self._cx_contas(aba)
+        feitos = set(aba["enviados"])
+        cheias = [c for c in contas if c[1] or c[2]]
+        na_nuvem = sum(1 for _, e, s, _a in cheias if self._cx_chave(e, s) in feitos)
+        pendentes = len(cheias) - na_nuvem
+
+        lotes = tk.Frame(w, bg=t["bg"])
+        lotes.pack(fill="x", padx=14, pady=(10, 0))
+        for i, a in enumerate(dados["abas"]):
+            on = i == dados["aba_aberta"]
+            b = p.botao(lotes, a["nome"], lambda i=i: self._cx_mudar_aba(i), "primario" if on else "neutro",
+                        fonte=p.fonte(-3, "bold" if on else "normal"), padx=8, pady=4)
+            b.pack(side="left", padx=(0, 4))
+            b.label.bind("<Button-3>", lambda e, i=i: self._cx_menu_aba(e, i))
+        p.botao(lotes, "+ lote", self._cx_nova_aba, "icone", fonte=p.fonte(-3), padx=6, pady=4).pack(side="left")
+
+        resumo = f"{len(cheias)} conta{'s' if len(cheias) != 1 else ''}"
+        if cheias:
+            resumo += f" · {na_nuvem} na nuvem · {pendentes} a enviar"
+        sub = self.subtitulo(resumo)
+
+        self.rodape_status()
+        acoes = tk.Frame(w, bg=t["bg"])
+        acoes.pack(side="bottom", fill="x", padx=14, pady=(8, 4))
+        acoes.columnconfigure((0, 1, 2), weight=1, uniform="cx")
+        p.botao(acoes, "+ Conta", self._cx_adicionar_conta, fonte=p.fonte(-2), pady=8).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        if getattr(self, "_cx_enviando", False):
+            txt, cmd, estilo = "Enviando…", lambda: None, "neutro"
+        elif pendentes:
+            txt, cmd, estilo = f"☁ Enviar {pendentes} para a nuvem", self._cx_enviar_lote_d1, "primario"
+        else:
+            txt, cmd, estilo = ("✓ Tudo na nuvem" if cheias else "Nada para enviar"), lambda: None, "neutro"
+        p.botao(acoes, txt, cmd, estilo, fonte=p.fonte(-2, "bold"), pady=8).grid(
+            row=0, column=1, columnspan=2, sticky="ew")
+        tk.Frame(w, bg=t["border"], height=1).pack(side="bottom", fill="x")
+
+        lista = p.lista_rolavel(w, self.ajuste_largura(sub))
+        rotulos = ("e-mail", "senha", "app")
+        abertas = getattr(self, "_cx_abertas", set())
+        foco, self._cx_foco = getattr(self, "_cx_foco", None), None
+        for n, email, senha, app in contas:
+            if not (email or senha or app) and n not in abertas:
+                linha = tk.Frame(lista, bg=t["bg"], highlightthickness=1, highlightbackground=t["border"])
+                linha.pack(fill="x", pady=(0, 6))
+                tk.Label(linha, text=f"Conta {n + 1}  ·  vazia", font=p.fonte(-5), bg=t["bg"], fg=t["muted"],
+                         padx=10, pady=5).pack(side="left")
+                x = tk.Label(linha, text="✕", font=p.fonte(-4), bg=t["bg"], fg=t["muted"], cursor="hand2", padx=8)
+                x.pack(side="right")
+                x.bind("<Button-1>", lambda e, n=n: self._cx_excluir_conta(n))
+                x.bind("<Enter>", lambda e, x=x: x.configure(fg=t["erro"]))
+                x.bind("<Leave>", lambda e, x=x: x.configure(fg=t["muted"]))
+                p.botao(linha, "Preencher", lambda n=n: self._cx_abrir(n), "icone", fonte=p.fonte(-5),
+                        padx=8, pady=3).pack(side="right")
+                continue
+            enviada = (email or senha) and self._cx_chave(email, senha) in feitos
+            borda = tk.Frame(lista, bg=t["ok"] if enviada else t["border"])
+            borda.pack(fill="x", pady=(0, 8))
+            corpo = tk.Frame(borda, bg=t["surface"], padx=10, pady=8)
+            corpo.pack(fill="both", padx=1, pady=1)
+            corpo.columnconfigure(1, weight=1)
+
+            topo = tk.Frame(corpo, bg=t["surface"])
+            topo.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+            tk.Label(topo, text=f"Conta {n + 1}", font=p.fonte(-4, "bold"), bg=t["surface"],
+                     fg=t["text"]).pack(side="left")
+            if enviada:
+                tk.Label(topo, text="✓ na nuvem", font=p.fonte(-6, "bold"), bg=t["surface"], fg=t["ok"],
+                         padx=6).pack(side="left")
+            elif not (email or senha):
+                tk.Label(topo, text="vazia", font=p.fonte(-6), bg=t["surface"], fg=t["muted"],
+                         padx=6).pack(side="left")
+            x = tk.Label(topo, text="✕", font=p.fonte(-3), bg=t["surface"], fg=t["muted"], cursor="hand2", padx=4)
+            x.pack(side="right")
+            x.bind("<Button-1>", lambda e, n=n: self._cx_excluir_conta(n))
+            x.bind("<Enter>", lambda e, x=x: x.configure(fg=t["erro"]))
+            x.bind("<Leave>", lambda e, x=x: x.configure(fg=t["muted"]))
+
+            for k, valor in enumerate((email, senha, app)):
+                tk.Label(corpo, text=rotulos[k], font=p.fonte(-5), bg=t["surface"], fg=t["muted"],
+                         anchor="w", width=6).grid(row=k + 1, column=0, sticky="w")
+                ent = tk.Entry(corpo, font=p.fonte(-3), bg=t["bg"], fg=t["text"], insertbackground=t["text"],
+                               relief="flat", highlightthickness=1, highlightbackground=t["border"],
+                               highlightcolor=t["accent"], selectbackground=t["accent"],
+                               selectforeground=t["on_accent"])
+                ent.insert(0, aba["caixas"][n * 3 + k])
+                ent.grid(row=k + 1, column=1, sticky="ew", pady=2, ipady=3)
+                ent.bind("<KeyRelease>", self._cx_autosalvar)
+                ent.bind("<Return>", lambda e: e.widget.tk_focusNext().focus_set())
+                p.botao(corpo, "Colar", lambda ent=ent: self._cx_colar(ent), fonte=p.fonte(-5), padx=8,
+                        pady=2).grid(row=k + 1, column=2, sticky="ew", padx=(6, 0), pady=2)
+                self._cx_widgets.append((n * 3 + k, ent))
+                if foco == n and k == 0:
+                    p.root.after(50, ent.focus_set)
+
+        self.nota_rodape(lista, "Na aba Contas, o botão → Caixinhas põe a conta na próxima vaga deste lote. "
+                                "Colar manda o campo para o emulador. Contas com borda verde já estão na nuvem e "
+                                "não são enviadas de novo. Botão direito num lote: renomear ou apagar.")
+        self.status(self.status_txt, self.status_tipo)
+
+    def _enviar_conta_para_caixinhas(self, conta):
+        dados = self._carregar_caixinhas()
+        aba = dados["abas"][dados["aba_aberta"]]
+        email, senha, app = conta.get("email", ""), conta.get("senha", ""), conta.get("onde", "")
+        contas = self._cx_contas(aba)
+        if any(e.lower() == email.strip().lower() and e for _, e, _s, _a in contas):
+            self.status(f"{email} já está no {aba['nome']}.", "erro")
+            return
+        livre = next((n for n, e, s, a in contas if not (e or s or a)), None)
+        if livre is None:
+            livre = len(contas)
+            aba["caixas"].extend(["", "", ""])
+        aba["caixas"][livre * 3:livre * 3 + 3] = [email, senha, app]
+        self._salvar_caixinhas(dados)
+        self.status(f"{email} → {aba['nome']} (conta {livre + 1}).", "ok")
+
     def construir_emails(self):
         p, t, w = self.p, self.p.t, self.win
         if not self.cfg.get("email_token"):
@@ -11383,7 +11743,7 @@ class PainelGravacoes:
                 b.grid(row=0, column=k, sticky="ew", padx=(0 if k == 0 else 4, 0))
         construtores = {"proxies": self.construir_proxies, "status": self.construir_status, "emails": self.construir_emails, "senhas": self.construir_senhas,
                         "contas": self.construir_contas, "bio": self.construir_bio, "fotos": self.construir_fotos,
-                        "empresa": self.construir_empresa}
+                        "empresa": self.construir_empresa, "caixinhas": self.construir_caixinhas}
         if aba in construtores:
             if aba not in ("contas", "empresa"):  # essas duas põem a faixa depois do subtítulo
                 self.faixa_rotina()
@@ -11459,7 +11819,7 @@ def main(tudo=False):
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-    root = tk.Tk()
+    root = tk.Tk(className="PainelScalada")  # nome fixo da janela: casa com o ícone fixado na barra de tarefas
     instalar_registro_erros(root)
     registrar(f"painel aberto{' (IniciarTudo)' if tudo else ''}")
     try:
