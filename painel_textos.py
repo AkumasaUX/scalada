@@ -3766,13 +3766,14 @@ class Adb:
                 self.tecla(67)  # Delete
         if re.fullmatch(r"[A-Za-z0-9@._+-]+", texto):
             # E-mail, senha e código: digita direto. A área de transferência do PC nem sempre chega ao emulador.
+            self._texto_fallback = None
             self.shell("input", "text", texto)
             self.ui.put(("enviado", resumo))
         elif self.cfg["modo"] == "digitar":
             self.digitar(texto, False, resumo)
         else:
             self.colar(False, atraso_s, resumo)
-            if campo and not self.texto_no_campo(tipo, texto):  # não entrou: tenta mais uma vez
+            if campo and tipo != "senha" and not self.texto_no_campo(tipo, texto):
                 time.sleep(1.0)
                 if getattr(self, "_sem_wl_copy", False):
                     self.shell("input", "text", self._texto_shell(self._sem_acento(texto)))
