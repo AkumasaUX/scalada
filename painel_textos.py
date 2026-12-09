@@ -54,10 +54,7 @@ WINDOWS = sys.platform == "win32"
 LINUX = sys.platform.startswith("linux")
 import editor_blocos as eb  # editor de blocos das gravações (editor_blocos.py, ao lado do painel)
 
-_pasta_pai = os.path.dirname(PASTA)
-if _pasta_pai not in sys.path:
-    sys.path.insert(0, _pasta_pai)
-try:
+try:  # aba Caixinhas (pasta caixinhas_fofas/, ao lado do painel)
     from caixinhas_fofas import caixinhas as caixinhas_mod
 except ImportError:
     caixinhas_mod = None
@@ -10964,7 +10961,7 @@ class PainelGravacoes:
     # ---------- aba Caixinhas ----------
 
     def _carregar_cloudflare_cfg(self):
-        arq = os.path.join(os.path.dirname(PASTA), "caixinhas_fofas", "cloudflare.json")
+        arq = os.path.join(PASTA, "caixinhas_fofas", "cloudflare.json")
         try:
             with open(arq, encoding="utf-8") as f:
                 return json.load(f)

@@ -17,3 +17,5 @@ proxies_lista.txt
 proxies_fixos.txt
 *.log
 pacote_amigo.zip
+caixinhas_fofas/caixinhas.json
+caixinhas_fofas/cloudflare.json
