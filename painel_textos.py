@@ -2584,6 +2584,7 @@ class Adb:
                 registrar(f"Akmgen: simulador de bateria não abriu ({e})")
 
     def _ligar_waydroid(self, limite_s=240):
+        self.mexendo_emulador_ate = max(getattr(self, "mexendo_emulador_ate", 0), time.monotonic() + limite_s + 60)
         st = wd.status()
         ja_ligado = wd.ligado(st) and (not wd.sessao_x11() or wd.weston_vivo())
         if not ja_ligado and self._pasta_akmgen() and self.cfg.get("akmgen_ao_ligar", True):
@@ -2613,6 +2614,7 @@ class Adb:
                             self.cfg["waydroid_props"] = True  # uma vez só; vale a partir da próxima vez
                             self.ui.put(("salvar",))
                             registrar("Waydroid: mouse vira toque (fake_touch) a partir da próxima vez")
+                        self.mexendo_emulador_ate = time.monotonic() + 30
                         self._depois_de_ligar("waydroid", self.serial_wd, "Waydroid ligado")
                         return
                 except AdbErro:
@@ -5018,7 +5020,7 @@ class Adb:
 
     def vigiar_travamento(self):
         """Chamado a cada minuto. O emulador ligado que não responde (o Android travou, ou o adb embolou):
-        na 2ª vez reinicia o adb; na 3ª fecha o emulador e liga de novo (cold boot). Manda ("emulador", ...)."""
+        na 3ª vez reinicia o adb; na 5ª fecha o emulador e liga de novo. Manda ("emulador", ...)."""
         if time.monotonic() < self.mexendo_emulador_ate:
             self.falhas_resposta = 0
             return
@@ -5033,9 +5035,19 @@ class Adb:
                 self.falhas_resposta = 0
                 return
         except (AdbErro, StopIteration):
-            pass
+            if self.waydroid:
+                try:
+                    self.conectar_waydroid()
+                    serial = next(s for s, estado in self._emuladores_adb().items() if estado == "device")
+                    if self._rodar(["-s", serial, "shell", "echo", "ok"], timeout=20).strip() == "ok":
+                        self.falhas_resposta = 0
+                        return
+                except (AdbErro, StopIteration):
+                    pass
         self.falhas_resposta += 1
-        if self.falhas_resposta == 2:
+        if self.falhas_resposta < 3:
+            return
+        if self.falhas_resposta == 3:
             registrar("emulador sem resposta: reiniciando o adb")
             if self.waydroid:
                 subprocess.run([self.caminho, "kill-server"], capture_output=True, timeout=15)
@@ -5045,7 +5057,7 @@ class Adb:
                                creationflags=subprocess.CREATE_NO_WINDOW)
             self._serial_guardado = (None, 0.0)
             return
-        if self.falhas_resposta < 3:
+        if self.falhas_resposta < 5:
             return
         self.falhas_resposta = 0
         registrar("emulador travado: fechando e ligando de novo")
@@ -6057,7 +6069,7 @@ class Painel:
             except Exception:
                 registrar("ERRO ao conferir se o emulador travou", sys.exc_info())
             try:
-                if not self.adb.waydroid and self.adb._qemu_rodando():
+                if self.adb.waydroid or self.adb._qemu_rodando():
                     self.adb.vigiar_tela_branca()
             except Exception:
                 registrar("ERRO ao conferir a tela branca", sys.exc_info())
