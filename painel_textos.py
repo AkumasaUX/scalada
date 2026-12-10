@@ -794,7 +794,7 @@ def expandir(texto):
 
 
 # Botões do painel que entram numa gravação (além dos toques no emulador).
-NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo Chrome", "colar_email": "Colar e-mail",
+NOMES_ACAO = {"entrar_app": "▶ Pelo app", "entrar_chrome": "Pelo navegador", "colar_email": "Colar e-mail",
               "colar_senha": "Colar senha", "gerenciador": "⇄ Gerenciador", "colar_codigo": "Colar código",
               "colar_texto": "Colar texto", "gerar_senha": "Gerar senha", "colar_senha_nova": "Colar senha nova",
               "bio_sortear": "Sortear bio", "bio": "Colar bio", "foto": "Mandar foto",
@@ -1979,17 +1979,17 @@ APPS_PESADOS = (
 )
 # Apps que uma versão anterior desligou e precisam ficar ligados: a Play Store (desligada na VERSAO_LEVE 2)
 # fornece serviços que a verificação de segurança do TikTok pode usar; sem ela a página ficou em branco.
-APPS_RELIGAR = ("com.android.vending",)
+APPS_RELIGAR = ("com.android.vending", "org.lineageos.jelly")
 # Ajustes globais do Android que tiram trabalho de fundo (Bluetooth e buscas de Wi-Fi/Bluetooth).
-# Só as animações de janela: a de animador (animator_duration_scale) fica ligada; com ela em 0 o TikTok entra
-# em "reduzir movimento" e páginas dele (como a verificação de segurança) podem não abrir.
+# Só as animações de janela (window e transition). A de animador (animator_duration_scale) fica no padrão:
+# com ela em 0 o TikTok entra em "reduzir movimento" e páginas (verificação de segurança) não abrem.
 AJUSTES_LEVES = (("bluetooth_on", "0"), ("ble_scan_always_enabled", "0"), ("wifi_scan_always_enabled", "0"),
                  ("window_animation_scale", "0"), ("transition_animation_scale", "0"),
-                 ("animator_duration_scale", "0"), ("activity_manager_constants", "max_cached_processes=8"),
+                 ("activity_manager_constants", "max_cached_processes=8"),
                  # dados móveis ligados junto com o Wi-Fi e sugestões de redes: trabalho de rede à toa
                  ("mobile_data_always_on", "0"), ("network_recommendations_enabled", "0"))
 # Sobe quando APPS_PESADOS ou AJUSTES_LEVES mudam: os aparelhos já deixados leves recebem a lista nova.
-VERSAO_LEVE = 5
+VERSAO_LEVE = 6
 
 
 def ajustar_config_ini(caminho, valores):
@@ -2593,7 +2593,7 @@ class Adb:
         for cmd in () if not self.cfg.get("akmgen_leve", True) else (
                     ["settings", "put", "global", "window_animation_scale", "0"],
                     ["settings", "put", "global", "transition_animation_scale", "0"],
-                    ["settings", "put", "global", "animator_duration_scale", "0"],
+                    ["settings", "put", "global", "animator_duration_scale", "1"],
                     ["settings", "put", "global", "activity_manager_constants", "max_cached_processes=8"]):
             try:
                 self._rodar(["-s", serial, "shell", *cmd], timeout=10)
@@ -3039,8 +3039,77 @@ class Adb:
         return (re.search(r"mCurrentFocus=.*", self.shell("dumpsys", "window", timeout=10)) or [""])[0]
 
     CHROME = "com.android.chrome"
+    NAVEGADORES = ("com.android.chrome", "org.chromium.chrome", "org.chromium.webview_shell",
+                   "com.brave.browser", "org.mozilla.firefox", "org.mozilla.fenix",
+                   "com.opera.browser", "com.opera.mini.native", "com.microsoft.emmx",
+                   "com.vivaldi.browser", "org.lineageos.jelly", "com.anthropic.nickel",
+                   "com.anthropic.nickel.browser", "org.nickel.nickel")
     SITE_LOGIN = "https://www.tiktok.com/login/phone-or-email/email"
     SITE_SAIR = "https://www.tiktok.com/passport/web/logout/"
+
+    _navegador_cache = None
+
+    def _habilitar_pacote(self, pacote):
+        """Habilita um app desabilitado no emulador. Devolve True se conseguiu."""
+        try:
+            self.shell("pm", "enable", pacote, timeout=10)
+            return True
+        except AdbErro:
+            return False
+
+    def _achar_navegador(self):
+        """Detecta o navegador instalado no emulador, habilitando-o se preciso. Devolve o pacote ou None."""
+        if self._navegador_cache:
+            return self._navegador_cache
+        try:
+            habilitados = self.shell("pm", "list", "packages", timeout=15)
+        except AdbErro:
+            return None
+        for pacote in self.NAVEGADORES:
+            if f"package:{pacote}" in habilitados:
+                self._navegador_cache = pacote
+                return pacote
+        for linha in habilitados.splitlines():
+            p = linha.replace("package:", "").strip()
+            if "browser" in p.lower() or "chrome" in p.lower():
+                self._navegador_cache = p
+                return p
+        try:
+            todos = self.shell("pm", "list", "packages", "-d", timeout=15)
+        except AdbErro:
+            todos = ""
+        for pacote in self.NAVEGADORES:
+            if f"package:{pacote}" in todos:
+                registrar(f"Navegador {pacote} desabilitado: habilitando…")
+                if self._habilitar_pacote(pacote):
+                    self._navegador_cache = pacote
+                    return pacote
+        return None
+
+    def _preparar_navegador(self):
+        """Garante que há um navegador no emulador. Se não tiver, tenta habilitar ou avisa o usuário.
+        Devolve o pacote do navegador ou None."""
+        nav = self._achar_navegador()
+        if nav:
+            return nav
+        self.avisar("Nenhum navegador encontrado. Tentando instalar…")
+        try:
+            self.shell("pm", "install-existing", "org.lineageos.jelly", timeout=15)
+            self._navegador_cache = "org.lineageos.jelly"
+            return "org.lineageos.jelly"
+        except AdbErro:
+            pass
+        try:
+            self.shell("pm", "install-existing", "com.android.chrome", timeout=15)
+            self._navegador_cache = "com.android.chrome"
+            return "com.android.chrome"
+        except AdbErro:
+            pass
+        self.ui.put(("status", "Não achei nenhum navegador no emulador. "
+                     "Para o login pelo site funcionar, instale um navegador:\n"
+                     "• No terminal: sudo waydroid shell pm install-existing org.lineageos.jelly\n"
+                     "• Ou instale o Chrome/Firefox por APK no emulador.", True))
+        return None
     BOTOES_CODIGO = ("next", "continue", "verify", "submit", "confirm", "log in", "avançar", "avancar",
                      "continuar", "verificar", "enviar", "confirmar", "entrar")
 
@@ -3129,28 +3198,44 @@ class Adb:
             self._tocar(min(botoes, key=lambda n: n["y"]))
         return True
 
+    def _abrir_url(self, url):
+        """Abre uma URL no navegador do emulador (qualquer um que estiver instalado)."""
+        nav = self._achar_navegador()
+        if nav:
+            self.shell("am", "start", "-a", "android.intent.action.VIEW", "-d", url, nav)
+        else:
+            self.shell("am", "start", "-a", "android.intent.action.VIEW", "-d", url)
+
     def _entrar_pelo_site(self, email, senha, espera_s=300):
-        """Entra na conta pelo site do TikTok no Chrome do emulador (lá a verificação de segurança abre).
+        """Entra na conta pelo site do TikTok no navegador do emulador (lá a verificação de segurança abre).
         Sai da conta que estiver no site, põe e-mail e senha, toca em Log in, pede o código na caixinha do
         painel e espera a pessoa (quebra-cabeça, se houver). Devolve (ok, detalhe)."""
-        chrome = f"{self.CHROME}/com.google.android.apps.chrome.Main"
-        self.shell("am", "start", "-n", chrome, "-a", "android.intent.action.VIEW", "-d", self.SITE_SAIR)
-        time.sleep(4)  # sai da conta anterior do site, para não confundir as contas
-        self.shell("am", "start", "-n", chrome, "-a", "android.intent.action.VIEW", "-d", self.SITE_LOGIN)
+        nav = self._preparar_navegador()
+        if not nav:
+            return False, ("não achei nenhum navegador no emulador. Instale um (Chrome, Firefox, Brave…) "
+                           "para o login pelo site funcionar")
+        self._abrir_url(self.SITE_SAIR)
+        time.sleep(4)
+        self._abrir_url(self.SITE_LOGIN)
         digitado = avisou = False
         pedidos, ultimo_pedido = 0, 0.0
         inicio = time.monotonic()
         while time.monotonic() - inicio < espera_s:
             time.sleep(2)
-            nos = [n for n in self.ler_tela() if n.get("package") == self.CHROME]
+            nos = [n for n in self.ler_tela() if n.get("package") == nav]
             if not nos:
-                continue
+                nos = [n for n in self.ler_tela() if "WebView" in n.get("class", "")
+                       or "browser" in n.get("package", "").lower()]
+                if not nos:
+                    continue
             pular = self._achar(nos, "stay signed out", "no thanks", "use without an account", "got it",
-                                "accept & continue", "continuar sem conta", "não, obrigado")
-            if pular:  # telas de boas-vindas do Chrome
+                                "accept & continue", "continuar sem conta", "não, obrigado",
+                                "accept all", "aceitar tudo", "allow", "permitir")
+            if pular:
                 self._tocar(pular)
                 continue
-            url = next((n.get("text") or "" for n in nos if n.get("resource-id", "").endswith("url_bar")), "")
+            url = next((n.get("text") or "" for n in nos if n.get("resource-id", "").endswith("url_bar")
+                        or n.get("resource-id", "").endswith("url") or "url" in n.get("resource-id", "").lower()), "")
             if digitado and "tiktok.com" in url and "login" not in url and "logout" not in url:
                 return True, ""
             if digitado:
@@ -3163,25 +3248,29 @@ class Adb:
                     continue
                 if not avisou and time.monotonic() - inicio > 30:
                     avisou = True
-                    self.ui.put(("login_aviso", "Se o site mostrar um quebra-cabeça, faça no Chrome do emulador. "
+                    self.ui.put(("login_aviso", "Se o site mostrar um quebra-cabeça, faça no navegador do emulador. "
                                                 "O painel espera e depois entra no app sozinho."))
                 continue
             campos = [n for n in nos if "EditText" in n.get("class", "")
-                      and not n.get("resource-id", "").endswith("url_bar")]
+                      and not n.get("resource-id", "").endswith("url_bar")
+                      and "url" not in n.get("resource-id", "").lower()]
             senha_c = next((n for n in campos if n.get("password") == "true"), None)
             email_c = next((n for n in campos if senha_c and n is not senha_c and n["y"] < senha_c["y"]), None)
             if not (senha_c and email_c):
                 if time.monotonic() - inicio > 60:
-                    return False, "o site do TikTok não abriu a tela de login no Chrome"
+                    return False, "o site do TikTok não abriu a tela de login no navegador"
                 continue
             self._digitar_no_campo(email_c, email)
             self._digitar_no_campo(senha_c, senha)
             self._fechar_teclado()
-            botoes = [n for n in self.ler_tela() if n.get("package") == self.CHROME and self._rotulo(n) == "log in"]
+            botoes = [n for n in self.ler_tela() if n.get("package") == nav and self._rotulo(n) == "log in"]
+            if not botoes:
+                botoes = [n for n in self.ler_tela() if self._rotulo(n) == "log in"
+                          and n.get("enabled") != "false" and "Button" in n.get("class", "")]
             if botoes:
-                self._tocar(max(botoes, key=lambda n: n["y"]))  # o botão (o título "Log in" fica em cima)
+                self._tocar(max(botoes, key=lambda n: n["y"]))
             digitado = True
-        return False, "o login pelo site não terminou a tempo. Termine no Chrome e clique de novo"
+        return False, "o login pelo site não terminou a tempo. Termine no navegador e clique de novo"
 
     MSG_VERIFICACAO = ("o TikTok pediu a verificação de segurança de \"login suspeito\", e no emulador essa "
                        "página fica em branco (é uma proteção do próprio TikTok). Tente de novo mais tarde; contas "
@@ -3213,16 +3302,17 @@ class Adb:
         return "ok"
 
     def entrar_site_e_app(self, email, senha):
-        """Conta que já existe: entra primeiro pelo site no Chrome (onde a verificação de segurança abre) e
+        """Conta que já existe: entra primeiro pelo site no navegador (onde a verificação de segurança abre) e
         depois no app. O código do e-mail vai pela caixinha do painel. Manda ("login", ok, detalhe)."""
         try:
-            self.ui.put(("login_aviso", "Entrando pelo site no Chrome do emulador…"))
+            self.ui.put(("login_aviso", "Entrando pelo site no navegador do emulador…"))
             self.preparar_codigo_auto(email)
             self.shell("am", "force-stop", self.TIKTOK)
             ok, detalhe = self._entrar_pelo_site(email, senha)
             if not ok:
                 return self.ui.put(("login", False, detalhe))
             self.ui.put(("login_aviso", "Entrou pelo site. Abrindo o app do TikTok…"))
+
             self.entrar_conta(email, senha, pelo_site=True)
         except AdbErro as e:
             self.ui.put(("login", False, str(e)))
@@ -3260,7 +3350,7 @@ class Adb:
                         return self.ui.put(("login", True, botao))
                     self.shell("am", "force-stop", self.TIKTOK)  # a tela branca não deixa voltar
                     return self.ui.put(("login", False, self.MSG_VERIFICACAO + (
-                        "" if pelo_site else ". Se quiser, tente pelo botão Pelo Chrome")))
+                        "" if pelo_site else ". Se quiser, tente pelo botão Pelo navegador")))
                 email_campo = next((n for n in nos if "EditText" in n.get("class", "")
                                     and re.search(r"email|username|e-mail|usuário",
                                                   (n.get("hint") or "").lower())), None)
@@ -3449,7 +3539,9 @@ class Adb:
                "PB": "Paraiba", "PR": "Parana", "PE": "Pernambuco", "PI": "Piaui", "RJ": "Rio de Janeiro",
                "RN": "Rio Grande do Norte", "RS": "Rio Grande do Sul", "RO": "Rondonia", "RR": "Roraima",
                "SC": "Santa Catarina", "SP": "Sao Paulo", "SE": "Sergipe", "TO": "Tocantins"}
-    PACOTES_GERENCIADOR = ("com.zhiliaoapp.musically", TIKTOK_STUDIO, "com.android.chrome")
+    PACOTES_GERENCIADOR = ("com.zhiliaoapp.musically", TIKTOK_STUDIO, "com.android.chrome",
+                           "org.chromium.chrome", "org.mozilla.firefox", "org.mozilla.fenix",
+                           "com.brave.browser")
 
     @classmethod
     def _rotulo(cls, n):
@@ -3587,7 +3679,8 @@ class Adb:
             self.preparar_codigo_auto(self.email_login)
         try:
             foco = self._foco()
-            if self.TIKTOK not in foco and TIKTOK_STUDIO not in foco and self.CHROME not in foco:
+            nav = self._achar_navegador() or self.CHROME
+            if self.TIKTOK not in foco and TIKTOK_STUDIO not in foco and nav not in foco:
                 self.avisar("Abrindo o TikTok…")  # emulador recém-ligado ou o TikTok fechado: abre sozinho
                 self.shell("monkey", "-p", self.TIKTOK, "-c", "android.intent.category.LAUNCHER", "1")
                 time.sleep(10)
@@ -5052,7 +5145,7 @@ class Adb:
             self.branca_desde = time.monotonic() + 600  # avisa de novo só daqui a ~10 min
             registrar("tela do TikTok em branco (verificação de segurança) há mais de 1 minuto")
             self.ui.put(("status", "A tela do TikTok ficou em branco (verificação de segurança que não carregou). "
-                                   "Aperte Voltar no emulador e tente entrar nessa conta pelo botão Pelo Chrome "
+                                   "Aperte Voltar no emulador e tente entrar nessa conta pelo botão Pelo navegador "
                                    "(aba Contas): no site a verificação abre normal.", True))
 
     def vigiar_travamento(self):
@@ -7878,7 +7971,7 @@ class PainelGravacoes:
             self.status("Preparando… espere aparecer \"Gravando\".")
         elif not g.passos:
             self.status("Gravando. Grava os toques no emulador e também os botões do painel (▶ Pelo app, "
-                        "Pelo Chrome, ⇄ Gerenciador…): pode trocar de aba. No fim, clique em Concluir.")
+                        "Pelo navegador, ⇄ Gerenciador…): pode trocar de aba. No fim, clique em Concluir.")
         else:
             dica = ("Continue ou clique em Concluir." if any(p.get("texto") is True or "acao" in p for p in g.passos)
                     else "Na caixa de texto, clique em \"Texto aqui\" (ou continue e clique em Concluir).")
@@ -8861,8 +8954,8 @@ class PainelGravacoes:
     def menu_login(self, e, i):
         c = self.cfg["contas"][i]
         m = self.p.novo_menu()
+        m.add_command(label="Entrar pelo navegador (site e depois o app)", command=lambda: self.entrar_pelo_chrome(c))
         m.add_command(label="Entrar direto pelo app", command=lambda: self.entrar_pelo_app(c))
-        m.add_command(label="Entrar pelo Chrome (site e depois o app)", command=lambda: self.entrar_pelo_chrome(c))
         m.add_separator()
         m.add_command(label="Colar e-mail", command=lambda: self.colar(c["email"], c["email"]))
         m.add_command(label="Colar senha", command=lambda: self.colar(c["senha"], "senha"))
@@ -8902,12 +8995,14 @@ class PainelGravacoes:
         return True
 
     def entrar_pelo_chrome(self, c):
-        """Site do TikTok no Chrome do emulador e depois o app."""
+        """Site do TikTok no navegador do emulador e depois o app."""
         if not self._pode_entrar(c):
             return False
         self.p.adb.agendar(self.p.adb.entrar_site_e_app, c["email"], c["senha"])
-        self.status(f"Entrando com {c['email']} pelo Chrome e depois no app… não mexa no emulador. "
-                    "Quando o código chegar, o painel abre uma caixinha para colar.")
+        self.status(f"Entrando com {c['email']} pelo navegador e depois no app… não mexa no emulador. "
+                    "O login pelo navegador evita a tela branca do TikTok. "
+                    "Se pedir um quebra-cabeça, faça no emulador. "
+                    "Quando o código do e-mail chegar, o painel abre uma caixinha para colar.")
         self.rotina_anotar("entrar_chrome")
         return True
 
@@ -9321,7 +9416,7 @@ class PainelGravacoes:
                 and not ex.get("tentou_chrome")):
             ex["tentou_chrome"] = True  # plano B: no site a verificação abre normal
             self.p.entrando_conta = ""
-            self.status("A verificação do TikTok ficou em branco no app: tentando entrar pelo Chrome…", "erro")
+            self.status("A verificação do TikTok ficou em branco no app: tentando entrar pelo navegador…", "erro")
             if self.entrar_pelo_chrome(ex["conta"]):
                 ex["espera"] = "login"
                 return
@@ -9444,10 +9539,10 @@ class PainelGravacoes:
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         p.botao(botoes, "Colar senha", lambda: self.colar_da_conta(c, "senha"), "primario",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=0, column=1, sticky="ew")
-        p.botao(botoes, "▶ Pelo app", lambda: self.entrar_pelo_app(c), "primario",
+        p.botao(botoes, "▶ Pelo navegador", lambda: self.entrar_pelo_chrome(c), "primario",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=0, sticky="ew", padx=(0, 4),
                                                                  pady=(4, 0))
-        p.botao(botoes, "Pelo Chrome", lambda: self.entrar_pelo_chrome(c), "neutro",
+        p.botao(botoes, "Pelo app", lambda: self.entrar_pelo_app(c), "neutro",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=1, column=1, sticky="ew", pady=(4, 0))
         p.botao(botoes, "→ Caixinhas", lambda: self._enviar_conta_para_caixinhas(c), "neutro",
                 fonte=p.fonte(-4, "bold"), pady=4, padx=4).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
@@ -9513,6 +9608,10 @@ class PainelGravacoes:
         contas = self.cfg["contas"]
         n = len(contas)
         sub = self.subtitulo(f"E-mail e senha de cada conta · {n} guardada{'s' if n != 1 else ''}")
+        tk.Label(w, text="💡 Use \"Pelo navegador\" para entrar sem tela branca — "
+                 "ele faz o login pelo site e depois abre o app.",
+                 font=p.fonte(-5), bg=t["bg"], fg=t["muted"], anchor="w", wraplength=500,
+                 justify="left").pack(fill="x", padx=16, pady=(0, 4))
         self.faixa_rotina()
         self._grav_conta = self.gravacoes_com_conta()
         self.rodape_status()
