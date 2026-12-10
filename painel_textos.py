@@ -5417,6 +5417,10 @@ class Painel:
         self.status_txt = "Toque na caixa de texto do emulador e clique numa mensagem."
         self.status_tipo = "info"
         self.familia = self._escolher_fonte()
+        self._fontes = {}  # ver fonte()
+        # Todo widget nasce com a fonte padrão do Tk antes de receber a sua: sem ninguém segurando, ela fecha e
+        # reabre a cada widget criado (~8 ms cada no Linux). Rótulos invisíveis mantêm as fontes padrão abertas.
+        self._seguram_fontes = [tk.Label(root, font=f) for f in tkfont.names(root)]
         self.aberto_em = time.time()  # aba Status: há quanto tempo o painel está aberto
 
         root.title("Painel")
@@ -5494,9 +5498,18 @@ class Painel:
         return TEMAS[self.cfg["tema"]]
 
     def fonte(self, delta=0, peso="normal"):
-        return (self.familia, max(9, self.cfg["fonte"] + delta), peso)
+        """Nome de uma fonte que fica sempre aberta. No Linux o Tk leva ~8 ms para reabrir uma fonte que ficou sem
+        nenhum widget usando, e trocar de aba destrói e recria tudo: um rótulo invisível segura cada uma."""
+        tam = max(9, self.cfg["fonte"] + delta)
+        nome = f"painel_{tam}_{peso.replace(' ', '_')}"
+        if nome not in self._fontes:
+            f = tkfont.Font(root=self.root, name=nome, font=(self.familia, tam, peso))
+            self._fontes[nome] = (f, tk.Label(self.root, font=nome))
+        return nome
 
-    def salvar(self):
+    def salvar(self, mudou=True):
+        if mudou and self.pg:  # páginas de aba guardadas podem estar mostrando dado velho
+            self.pg.invalidar()
         try:
             gravar(self.dados)
         except OSError as e:
@@ -6648,6 +6661,25 @@ class Painel:
         elif e.delta:
             canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
 
+    def em_lotes(self, lista, itens, montar, primeiros=12, lote=3):
+        """Monta os primeiros itens já e o resto aos poucos, com a janela respondendo entre um lote e outro
+        (no Linux cada janela do X custa ~6 ms: uma lista grande travava mais de 1 s). Os itens vão num quadro
+        próprio, para o que vier depois na lista (a nota de rodapé) continuar embaixo de tudo."""
+        bloco = tk.Frame(lista, bg=self.t["bg"])
+        bloco.pack(fill="x")
+        itens = list(itens)
+
+        def seguir(i):
+            if not bloco.winfo_exists():  # a aba foi montada de novo ou fechada no meio
+                return
+            fim = i + (primeiros if i == 0 else lote)
+            for item in itens[i:fim]:
+                montar(bloco, item)
+            if fim < len(itens):
+                self.root.after(1, lambda: seguir(fim))
+        seguir(0)
+        return bloco
+
     def lista_rolavel(self, pai, ao_mudar_largura=None):
         """Área com rolagem que ocupa o resto da janela. Retorna o frame onde pôr os itens."""
         t = self.t
@@ -7287,10 +7319,11 @@ class Painel:
             "primario": (t["accent"], t["on_accent"], t["accent_hover"], t["accent"]),
             "icone": (t["bg"], t["muted"], t["hover"], t["bg"]),
         }[estilo]
-        caixa = tk.Frame(pai, bg=borda)
-        lbl = tk.Label(caixa, text=texto, bg=bg, fg=fg, font=fonte or self.fonte(-1), cursor="hand2",
-                       padx=extra.pop("padx", 12), pady=extra.pop("pady", 6), **extra)
-        lbl.pack(fill="both", expand=True, padx=1, pady=1)
+        # Uma janela só (a borda é o highlight do próprio Label): no Linux cada janela do X custa ~6 ms
+        lbl = tk.Label(pai, text=texto, bg=bg, fg=fg, font=fonte or self.fonte(-1), cursor="hand2",
+                       padx=extra.pop("padx", 12), pady=extra.pop("pady", 6), highlightthickness=1,
+                       highlightbackground=borda, highlightcolor=borda, **extra)
+        caixa = lbl
         lbl.cor_normal = bg
         lbl.bind("<Enter>", lambda e: lbl.configure(bg=hv))
         lbl.bind("<Leave>", lambda e: lbl.configure(bg=lbl.cor_normal))
@@ -7354,6 +7387,10 @@ class Painel:
         self.topo.pack(side="top", fill="x")
         self.rodape = tk.Frame(self.root)
         self.rodape.pack(side="bottom", fill="x")
+        # Mensagens e a área das outras abas ficam empilhadas aqui; a da frente é a que aparece. Trazer para a
+        # frente é instantâneo; esconder e mostrar de novo (pack) refazia todas as janelas do X.
+        self.meio = tk.Frame(self.root)
+        self.meio.pack(fill="both", expand=True)
         self.area_msg = tk.Frame(self.root)  # a aba Mensagens
 
     def construir_rodape(self):
@@ -7377,10 +7414,14 @@ class Painel:
         if not topo or not topo.winfo_exists():
             return
         t = self.t
+        aba = self.cfg.get("aba_direita") or "mensagens"
+        forma = (aba == "mensagens", id(t), self.cfg["fonte"])  # o que muda o desenho do topo, fora as cores das abas
+        if getattr(self, "_topo_forma", None) == forma and all(l.winfo_exists() for l in self._topo_abas.values()):
+            return self._pintar_abas(aba)
         for c in topo.winfo_children():
             c.destroy()
+        self._topo_forma, self._topo_abas = forma, {}
         topo.configure(bg=t["bg"])
-        aba = self.cfg.get("aba_direita") or "mensagens"
         cab = tk.Frame(topo, bg=t["bg"])
         cab.pack(fill="x", padx=14, pady=(10, 0))
         engrenagem = self.botao(cab, "⚙", lambda: self.menu_opcoes(engrenagem), "icone",
@@ -7407,20 +7448,24 @@ class Painel:
         abas = tk.Frame(topo, bg=t["border"], padx=1, pady=1)
         abas.pack(fill="x", padx=14, pady=(8, 0))
         abas.columnconfigure(tuple(range(6)), weight=1, uniform="aba")
-        no_cadastro = aba in dict(CADASTRO)
         ultima = (len(ABAS) - 1) // 3 * 3  # a última linha começa aqui; as abas dela dividem a largura
         for n, (chave, nome) in enumerate(ABAS):
-            on = chave == aba or (chave == "cadastro" and no_cadastro)
-            lbl = tk.Label(abas, text=nome, font=self.fonte(-3, "bold" if on else "normal"), padx=3, pady=6,
-                           bg=t["accent"] if on else t["surface"], fg=t["on_accent"] if on else t["text"],
-                           cursor="hand2")
+            lbl = tk.Label(abas, text=nome, padx=3, pady=6, cursor="hand2")
             larg = 6 // (len(ABAS) - ultima) if n >= ultima else 2
             lbl.grid(row=n // 3, column=(n % 3) * larg, columnspan=larg, sticky="nsew",
                      padx=(0 if n % 3 == 0 else 1, 0), pady=(0 if n < 3 else 1, 0))
             lbl.bind("<Button-1>", lambda e, c=chave: self.ir_para_aba(c))
-            if not on:
-                lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg=t["hover"]))
-                lbl.bind("<Leave>", lambda e, l=lbl: l.configure(bg=t["surface"]))
+            lbl.bind("<Enter>", lambda e, l=lbl: l.ligada or l.configure(bg=t["hover"]))
+            lbl.bind("<Leave>", lambda e, l=lbl: l.ligada or l.configure(bg=t["surface"]))
+            self._topo_abas[chave] = lbl
+        self._pintar_abas(aba)
+
+    def _pintar_abas(self, aba):
+        t, no_cadastro = self.t, aba in dict(CADASTRO)
+        for chave, lbl in self._topo_abas.items():
+            on = lbl.ligada = chave == aba or (chave == "cadastro" and no_cadastro)
+            lbl.configure(font=self.fonte(-3, "bold" if on else "normal"), bg=t["accent"] if on else t["surface"],
+                          fg=t["on_accent"] if on else t["text"])
 
     def ir_para_aba(self, chave):
         if chave == "cadastro":
@@ -7432,17 +7477,11 @@ class Painel:
         """Mostra a área da aba aberta: Mensagens (deste painel) ou a das outras abas."""
         pg = pg or self.pg
         msg = (self.cfg.get("aba_direita") or "mensagens") == "mensagens"
-        # winfo_manager (e não winfo_ismapped): vale também antes de a janela aparecer na tela
-        if msg:
-            if pg and pg.win.winfo_manager():
-                pg.win.pack_forget()
-            if not self.area_msg.winfo_manager():
-                self.area_msg.pack(fill="both", expand=True)
-        else:
-            if self.area_msg.winfo_manager():
-                self.area_msg.pack_forget()
-            if pg and not pg.win.winfo_manager():
-                pg.win.pack(fill="both", expand=True)
+        areas = [self.area_msg] + ([pg.area] if pg else [])
+        for a in areas:
+            if not a.winfo_manager():
+                a.place(in_=self.meio, x=0, y=0, relwidth=1, relheight=1)
+        (self.area_msg if msg or not pg else pg.area).lift()
 
     def construir(self):
         self.montar_janela()
@@ -7452,6 +7491,7 @@ class Painel:
         self.cartoes = []
         t = self.t
         self.root.configure(bg=t["bg"])
+        self.meio.configure(bg=t["bg"])
         self.area_msg.configure(bg=t["bg"])
         self.construir_rodape()
         self.construir_topo()
@@ -7574,6 +7614,24 @@ DICAS_ABA = {
 }
 
 
+class Pagina(tk.Frame):
+    """Uma aba montada. Fica empilhada com as outras na AreaAbas; a da frente é a que aparece.
+    after() vai para a janela principal: um after preso a um widget morre com ele, e a página pode ser
+    trocada por outra no meio de uma rotina que está esperando."""
+
+    def after(self, ms, func=None, *args):
+        return self._root().after(ms, func, *args)
+
+    def after_idle(self, func, *args):
+        return self._root().after_idle(func, *args)
+
+
+# Abas que recebem dados por fora (API de e-mails, adb, testes de proxy) sem passar por construir():
+# sempre montadas de novo ao abrir.
+ABAS_AO_VIVO = {"emails", "status", "proxies"}
+PAGINA_VALE_S = 120
+
+
 class AreaAbas(tk.Frame):
     """Lugar das abas (Gravações, E-mails, Contas…) dentro da janela única. Antes era uma janela à parte:
     o que era só de janela (título, tamanho, por cima) agora vale para a janela principal ou não faz nada."""
@@ -7606,7 +7664,11 @@ class PainelGravacoes:
 
     def __init__(self, painel):
         self.p = painel
-        self.win = AreaAbas(painel.root, bg=painel.t["bg"])  # as abas, dentro da janela única
+        # as abas, dentro da janela única. self.win é esta área; só enquanto uma aba é montada aponta para a
+        # página nova (é onde os construir_* põem os widgets).
+        self.area = self.win = AreaAbas(painel.root, bg=painel.t["bg"])
+        self._paginas = {}   # aba -> Pagina já montada
+        self._geracao = 0    # sobe a cada mudança: página de geração antiga não é reaproveitada
         self.win.title("Gravações e e-mails")
         self.win.attributes("-topmost", True)
         self.win.minsize(240, 320)
@@ -8209,12 +8271,12 @@ class PainelGravacoes:
         self.cfg["aba_direita"] = aba
         if aba in dict(CADASTRO):  # o Cadastro volta para a última das três que estava aberta
             self.cfg["aba_cadastro"] = aba
-        self.p.salvar()
+        self.p.salvar(mudou=False)
         if aba == "mensagens":  # aba do painel principal: só troca o que aparece
             self.p.construir_topo()
             self.p.mostrar_area(self)
         else:
-            self.construir()
+            self.construir(trocando=True)
 
     def emails_atualizados(self, mudou):
         """Chegou /status (ou erro) da API: redesenha a aba se ela estiver à mostra."""
@@ -9494,9 +9556,9 @@ class PainelGravacoes:
         lista = p.lista_rolavel(w, self.ajuste_largura(sub, 60))
         if not contas:
             self.estado_vazio(lista, "Nenhuma conta ainda", "Depois de criar uma conta, clique em + Guardar conta.")
-        for i, c in enumerate(contas):
-            if not filtro or self.dominio_de(c.get("email", "")) == filtro:
-                self.cartao_login(lista, i, c)
+        p.em_lotes(lista, [(i, c) for i, c in enumerate(contas)
+                           if not filtro or self.dominio_de(c.get("email", "")) == filtro],
+                   lambda pai, ic: self.cartao_login(pai, *ic), primeiros=4, lote=1)
         teclas = self.resumo_teclas()
         self.nota_rodape(lista, (f"Teclas: {teclas}. " if teclas else "") +
                          "Ficam guardadas só neste PC, no textos.json, sem proteção: não mande esse arquivo "
@@ -10113,8 +10175,7 @@ class PainelGravacoes:
         if not lista:
             self.estado_vazio(caixa, "Nenhum proxy na lista",
                               "Clique em + Adicionar meus e cole os seus proxies.")
-        for px in lista:
-            self.linha_proxy(caixa, px, px == atual, testes.get(px))
+        p.em_lotes(caixa, lista, lambda pai, px: self.linha_proxy(pai, px, px == atual, testes.get(px)))
         self.nota_rodape(caixa, "Clique num proxy para pôr no emulador (ele é testado antes). Botão direito: "
                                 "testar, copiar ou tirar da lista. Proxy HTTP: ip:porta ou ip:porta:usuário:senha; "
                                 "SOCKS5: socks5://ip:porta[:usuário:senha]. "
@@ -10468,15 +10529,18 @@ class PainelGravacoes:
         lista = p.lista_rolavel(w, self.ajuste_largura(sub))
         if not bios:
             tk.Label(lista, text="Nenhuma frase", font=p.fonte(0, "bold"), bg=t["bg"], fg=t["text"]).pack(pady=(40, 4))
-        for i, frase in enumerate(bios):
-            linha = tk.Frame(lista, bg=t["bg"], cursor="hand2")
-            linha.pack(fill="x", pady=(0, 6))
+        def frase_linha(pai, item):
+            i, frase = item
+            longa = len(frase) > BIO_MAX
+            linha = tk.Frame(pai, bg=t["bg"], cursor="hand2") if longa else pai  # quadro só quando tem aviso
+            if longa:
+                linha.pack(fill="x", pady=(0, 6))
             a = tk.Label(linha, text=frase, font=p.fonte(-2), bg=t["bg"], fg=t["text"], anchor="w", justify="left",
                          wraplength=230, cursor="hand2")
-            a.pack(fill="x")
+            a.pack(fill="x", pady=0 if longa else (0, 6))
             self.descricoes.append(a)
-            wdgs = [linha, a]
-            if len(frase) > BIO_MAX:
+            wdgs = [linha, a] if longa else [a]
+            if longa:
                 b = tk.Label(linha, text=f"longa demais: {len(frase)} letras", font=p.fonte(-6), bg=t["bg"],
                              fg=t["erro"], anchor="w")
                 b.pack(fill="x")
@@ -10486,6 +10550,7 @@ class PainelGravacoes:
                 wdg.bind("<Button-3>", lambda e, i=i, f=frase: self.menu_frase(e, i, f))
                 wdg.bind("<Enter>", lambda e, a=a: a.configure(fg=t["accent"]))
                 wdg.bind("<Leave>", lambda e, a=a: a.configure(fg=t["text"]))
+        p.em_lotes(lista, enumerate(bios), frase_linha)
         self.nota_rodape(lista, "Clique na caixa da bio no app antes de colar. "
                          "Botão direito numa frase: copiar, editar ou apagar.")
         self.status(self.status_txt, self.status_tipo)
@@ -11431,6 +11496,7 @@ class PainelGravacoes:
             aba["caixas"].extend(["", "", ""])
         aba["caixas"][livre * 3:livre * 3 + 3] = [email, senha, app]
         self._salvar_caixinhas(dados)
+        self.invalidar()
         self.status(f"{email} → {aba['nome']} (conta {livre + 1}).", "ok")
 
     def construir_emails(self):
@@ -11848,22 +11914,76 @@ class PainelGravacoes:
             w.bind("<Button-3>", lambda e: self.menu_gravacao(e, pasta, nome))
             w.bind("<Button-2>", lambda e: self.menu_gravacao(e, pasta, nome))
 
-    def construir(self):
-        p, t, w = self.p, self.p.t, self.win
-        if not w.winfo_exists():
-            return
-        for c in w.winfo_children():
-            if not isinstance(c, (tk.Toplevel, tk.Menu)):
-                c.destroy()
-        self.descricoes = []
-        w.configure(bg=t["bg"])
+    def invalidar(self):
+        """Os dados mudaram: nenhuma página guardada vale mais (cada uma é montada de novo ao abrir)."""
+        self._geracao += 1
 
-        self.construido_em = time.monotonic()
+    def _pagina_vale(self, aba):
+        pag = self._paginas.get(aba)
+        return (pag is not None and pag.winfo_exists() and pag.geracao == self._geracao
+                and aba not in ABAS_AO_VIVO and not (aba == "contas" and self.assist)
+                and time.monotonic() - pag.criada < PAGINA_VALE_S)
+
+    @staticmethod
+    def _e_widget(v):
+        if isinstance(v, tk.Misc):
+            return True
+        return isinstance(v, (list, tuple)) and any(
+            isinstance(x, tk.Misc) or (isinstance(x, tuple) and any(isinstance(y, tk.Misc) for y in x)) for x in v)
+
+    def construir(self, trocando=False):
+        """Monta a aba aberta numa página nova, escondida atrás da que está na tela, e só a traz para a frente
+        pronta: a troca não pisca. trocando=True (clique numa aba): se a página dela já está montada e nada
+        mudou desde então, só a traz para a frente."""
+        p, area = self.p, self.area
+        if not area.winfo_exists():
+            return
         aba = self.cfg.get("aba_direita", "gravacoes")
+        if not trocando and aba not in ABAS_AO_VIVO:  # as ao vivo se redesenham com dados só delas
+            self.invalidar()
         p.construir_topo()  # as abas ficam no topo da janela única (mudar de aba por aqui também atualiza)
         p.mostrar_area(self)
         if aba == "mensagens":  # a aba Mensagens é do painel principal; esta área fica escondida
             return
+        area.configure(bg=p.t["bg"])
+        if trocando and self._pagina_vale(aba):
+            pag = self._paginas[aba]
+            self.__dict__.update(pag.estado)  # rótulos e listas que os construir_* guardaram desta página
+            pag.lift()
+            self.status(self.status_txt, self.status_tipo)
+        else:
+            antes = dict(self.__dict__)
+            pag = Pagina(area, bg=p.t["bg"])
+            pag.place(x=0, y=0, relwidth=1, relheight=1)
+            pag.lower()  # monta escondida atrás da página que está na tela
+            self.construido_em = time.monotonic()
+            self.win = pag
+            try:
+                self._montar(aba)
+            finally:
+                self.win = area
+            pag.estado = {k: v for k, v in self.__dict__.items()
+                          if (k == "descricoes" or antes.get(k, pag) is not v) and self._e_widget(v)}
+            pag.geracao, pag.criada = self._geracao, time.monotonic()
+            area.update_idletasks()  # cria e desenha tudo ainda escondido
+            pag.lift()
+            self._paginas[aba], velha = pag, self._paginas.get(aba)
+            if velha is not None and velha is not pag:
+                p.root.after(30, velha.destroy)
+        for k, outra in list(self._paginas.items()):  # as que não podem mais ser reaproveitadas saem
+            if k != aba and not self._pagina_vale(k):
+                del self._paginas[k]
+                p.root.after(30, outra.destroy)
+        p.root.after(60, self._limpar_rolaveis)
+
+    def _limpar_rolaveis(self):
+        for k, c in list(self.p.rolaveis.items()):  # listas roláveis de páginas que já saíram
+            if not c.winfo_exists():
+                del self.p.rolaveis[k]
+
+    def _montar(self, aba):
+        p, t, w = self.p, self.p.t, self.win
+        self.descricoes = []
         no_cadastro = aba in dict(CADASTRO)
         if no_cadastro:  # Senhas · Bio · Fotos, como botões de troca embaixo das abas
             seg = tk.Frame(w, bg=t["bg"])
@@ -11934,11 +12054,13 @@ class PainelGravacoes:
         except OSError as e:
             pastas = []
             self.status_txt, self.status_tipo = f"Não consegui ler as gravações: {e}", "erro"
+        linhas = []
         for pasta, nomes in pastas:
-            self.linha_pasta(lista, pasta, nomes)
+            linhas.append((pasta, nomes, None))
             if pasta not in self.cfg["pastas_fechadas"]:
-                for nome in nomes:
-                    self.linha_gravacao(lista, pasta, nome)
+                linhas += [(pasta, nomes, nome) for nome in nomes]
+        p.em_lotes(lista, linhas, lambda pai, l: self.linha_pasta(pai, l[0], l[1]) if l[2] is None
+                   else self.linha_gravacao(pai, l[0], l[2]))
         self.nota_rodape(lista, "Clique ou ▶: roda agora, ao vivo. Botão direito: usar antes das mensagens, tecla "
                                 "de atalho, editar em blocos, renomear, mover, duplicar, apagar.")
         self.status(self.status_txt, self.status_tipo)
